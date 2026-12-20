@@ -225,10 +225,10 @@ function addRuin(x, z, w, d, h) {
   }
   // 边界外装饰岩石（不参与碰撞）
   for (let i = 0; i < 40; i++) {
-    const a = seeded() * Math.PI * 2, rr = 100 + seeded() * 25;
+    const a = seeded() * Math.PI * 2, rr = 97 + seeded() * 12;
     const x = Math.cos(a) * rr, z = Math.sin(a) * rr, r = 3 + seeded() * 5;
     const m = new THREE.Mesh(new THREE.DodecahedronGeometry(r, 0), matRock);
-    m.position.set(x, heightAt(x, z), z); m.rotation.set(seeded(), seeded() * 6, seeded());
+    m.position.set(x, Math.min(heightAt(x, z), heightAt(x + r, z), heightAt(x - r, z), heightAt(x, z + r), heightAt(x, z - r)) - r * 0.25, z); m.rotation.set(seeded(), seeded() * 6, seeded());
     m.receiveShadow = true;
     scene.add(m);
   }
@@ -709,7 +709,7 @@ window.addEventListener('keydown', (e) => {
   if (k === 'escape' || k === 'p') { if (state.mode === 'playing') pauseGame(); else if (state.mode === 'paused') resumeGame(); }
   if (k === 'm') Audio.toggleMute();
   if (k === 'r' && state.mode === 'playing') startReload();
-  if (k === '`') $('debug').classList.toggle('hidden');
+  if (k === '`' || k === 'f3') $('debug').classList.toggle('hidden');
   if (k === 'enter' && state.mode === 'menu') startGame();
 });
 window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
