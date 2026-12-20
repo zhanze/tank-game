@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>钢铁荒原 · 3D 坦克突击</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=Noto+Sans+SC:wght@400;500;700&display=swap" rel="stylesheet" />
+<link rel="icon" href="data:," />
+<link rel="stylesheet" href="./style.css" />
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="app"></div>
+
+<!-- 准星 -->
+<div id="reticle" aria-hidden="true"><span></span></div>
+
+<!-- HUD -->
+<div id="hud" class="game-ui hidden">
+  <div class="panel stats">
+    <div class="stat"><span class="label">得分</span><span id="score" class="num">0</span></div>
+    <div class="stat"><span class="label">剩余敌军</span><span id="enemies" class="num">5</span></div>
+    <div class="stat"><span class="label">用时</span><span id="time" class="num">0:00</span></div>
+  </div>
+
+  <div class="minimap-wrap">
+    <canvas id="minimap" width="360" height="360"></canvas>
+    <div class="hud-buttons">
+      <button id="btn-mute" class="icon-btn" data-interactive title="静音 (M)">声音 开</button>
+      <button id="btn-pause" class="icon-btn" data-interactive title="暂停 (Esc / P)">暂停</button>
+    </div>
+  </div>
+
+  <div class="panel armor">
+    <div class="row"><span class="label">装甲</span><span id="hp-text" class="num">100</span></div>
+    <div class="bar"><div id="hp-bar" class="fill"></div></div>
+  </div>
+
+  <div class="panel ammo">
+    <div class="row"><span class="label">弹药</span><span id="ammo-text" class="num">6 / 6</span></div>
+    <div id="ammo-pips" class="pips"></div>
+    <div class="bar thin"><div id="reload-bar" class="fill accent"></div></div>
+    <div id="reload-label" class="sub">就绪</div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <div id="damage-flash"></div>
+  <div id="ebars"></div>
+</div>
+
+<!-- 触屏控制 -->
+<div id="touch" class="hidden">
+  <div id="joy"><div id="joy-knob"></div></div>
+  <button id="touch-fire" data-interactive>开火</button>
+</div>
+
+<!-- 开始界面 -->
+<div id="menu" class="overlay">
+  <div class="overlay-card">
+    <div class="eyebrow">IRON WASTELAND · 3D 坦克突击</div>
+    <h1 class="title">钢铁荒原</h1>
+    <p class="lead">荒原上潜伏着 <b>5 辆敌方坦克</b>。利用岩石与废墟作为掩体，算准炮弹的抛物线，把它们全部摧毁。</p>
+    <div class="controls">
+      <div><kbd>W</kbd><kbd>S</kbd><span>前进 / 后退</span></div>
+      <div><kbd>A</kbd><kbd>D</kbd><span>车身转向</span></div>
+      <div><kbd>鼠标</kbd><span>转动炮塔瞄准</span></div>
+      <div><kbd>左键</kbd><kbd>空格</kbd><span>开火</span></div>
+      <div><kbd>R</kbd><span>手动换弹</span></div>
+      <div><kbd>滚轮</kbd><span>视角远近</span></div>
+      <div><kbd>Esc</kbd><kbd>P</kbd><span>暂停</span></div>
+      <div><kbd>M</kbd><span>静音</span></div>
+    </div>
+    <p class="hint touch-hint">触屏：左下摇杆驾驶，炮塔自动瞄准最近的可见敌人，右下按钮开火。</p>
+    <button id="btn-start" class="btn primary" data-interactive>开始作战</button>
+  </div>
+</div>
+
+<!-- 暂停 -->
+<div id="pause" class="overlay hidden">
+  <div class="overlay-card small">
+    <h2 class="title sm">已暂停</h2>
+    <div class="btn-row">
+      <button id="btn-resume" class="btn primary" data-interactive>继续</button>
+      <button id="btn-restart-p" class="btn" data-interactive>重新开始</button>
+    </div>
+  </div>
+</div>
+
+<!-- 结束 -->
+<div id="end" class="overlay hidden">
+  <div class="overlay-card small">
+    <div id="end-eyebrow" class="eyebrow">作战结束</div>
+    <h2 id="end-title" class="title sm">胜利</h2>
+    <div class="end-stats">
+      <div><span class="label">得分</span><span id="end-score" class="num">0</span></div>
+      <div><span class="label">击毁</span><span id="end-kills" class="num">0</span></div>
+      <div><span class="label">用时</span><span id="end-time" class="num">0:00</span></div>
+      <div><span class="label">命中率</span><span id="end-acc" class="num">0%</span></div>
+    </div>
+    <button id="btn-restart" class="btn primary" data-interactive>再来一局</button>
+  </div>
+</div>
+
+<div id="debug"></div>
+
+<script type="module" src="./game.js"></script>
+</body>
+</html>
