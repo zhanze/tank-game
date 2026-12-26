@@ -20,11 +20,15 @@ const CFG = {
 const WAVES = [
   { count: 3, hp: 72,  damage: 13, spread: 1.35, fireMul: 1.25, lead: 0,    seek: 0,    speed: 0.9 },
   { count: 4, hp: 85,  damage: 14, spread: 1.15, fireMul: 1.1,  lead: 0.25, seek: 0.5,  speed: 1.0 },
-  { count: 5, hp: 100, damage: 15, spread: 1.0,  fireMul: 1.0,  lead: 0.5,  seek: 0.7,  speed: 1.05 },
-  { count: 6, hp: 105, damage: 15, spread: 0.95, fireMul: 1.05, lead: 0.7,  seek: 0.85, speed: 1.1, retreat: true },
-  { count: 2, hp: 100, damage: 14, spread: 0.95, fireMul: 1.1,  lead: 0.6,  seek: 0.85, speed: 1.05, boss: true },
+  { count: 5, hp: 100, damage: 15, spread: 1.0,  fireMul: 1.0,  lead: 0.5,  seek: 0.7,  speed: 1.05, allies: 1 },
+  { count: 6, hp: 105, damage: 15, spread: 0.95, fireMul: 1.05, lead: 0.7,  seek: 0.85, speed: 1.1, retreat: true, allies: 2 },
+  { count: 2, hp: 100, damage: 14, spread: 0.95, fireMul: 1.1,  lead: 0.6,  seek: 0.85, speed: 1.05, boss: true, allies: 3 },
 ];
 const BOSS = { hp: 640, damage: 15, scale: 1.55, spread: 0.9, fireMul: 1.35, lead: 0.7, seek: 1, maxFwd: 6.5, turn: 0.95, turretTurn: 1.25, burst: 3, burstGap: 0.24, sight: 85 };
+
+// 队友坦克：跟随玩家、自动索敌
+const ALLY = { hp: 180, damage: 26, spread: 0.8, fireMul: 0.8, lead: 0.5, seek: 0, turretTurn: 2, sight: 72 };
+const ALLY_COLOR = '#4fd1c0';
 
 // 限时道具
 const BUFFS = {
@@ -349,15 +353,17 @@ const geoCache = {
 };
 
 class Tank {
-  constructor(isPlayer, isBoss = false) {
+  constructor(isPlayer, isBoss = false, isAlly = false) {
     this.isPlayer = isPlayer;
+    this.isAlly = isAlly;
+    this.friendly = isPlayer || isAlly;                   // 与玩家同一阵营
     this.isBoss = isBoss;
     this.scale = isBoss ? BOSS.scale : 1;
     this.radius = CFG.tankRadius * this.scale;            // 命中与坦克间碰撞
     this.navRadius = isBoss ? 2.8 : CFG.tankRadius;       // 与地形障碍碰撞（首领略小，避免卡在石缝里）
     this.P = { ...CFG.enemy };
     this.maxHp = 100;
-    const C = isBoss ? { hull: '#3d3230', accent: '#e8503e', dark: '#1d1917' } : isPlayer ? { hull: '#6b7440', accent: '#f0a032', dark: '#2e2c22' } : { hull: '#545454', accent: '#c8402f', dark: '#262422' };
+    const C = isAlly ? { hull: '#4d6f6b', accent: ALLY_COLOR, dark: '#22292a' } : isBoss ? { hull: '#3d3230', accent: '#e8503e', dark: '#1d1917' } : isPlayer ? { hull: '#6b7440', accent: '#f0a032', dark: '#2e2c22' } : { hull: '#545454', accent: '#c8402f', dark: '#262422' };
     this.mats = {
       hull: new THREE.MeshStandardMaterial({ color: C.hull, roughness: 0.75, metalness: 0.15, flatShading: true }),
       dark: new THREE.MeshStandardMaterial({ color: C.dark, roughness: 0.9, flatShading: true }),
@@ -506,7 +512,7 @@ function fireShell(tank, speed) {
   const ap = tank.isPlayer && hasBuff('ap');
   s.dmg = tank.isPlayer ? PS.damage * (ap ? 2 : 1) : tank.P.damage;
   s.splash = tank.isPlayer ? PS.splash : CFG.splashRadius;
-  s.mesh.material = ap ? shellMatAP : tank.isPlayer ? shellMat : shellMatEnemy;
+  s.mesh.material = ap ? shellMatAP : tank.friendly ? shellMat : shellMatEnemy;
   s.mesh.visible = true;
   s.mesh.position.copy(s.pos);
   return s;
@@ -655,7 +661,7 @@ function applyPickup(type) {
   if (type === 'rapid') state.reloading = Math.min(state.reloading, reloadTime());
   if (type === 'smoke') {
     // 敌人立刻丢失目标，只会去最后看到玩家的位置搜索
-    for (const e of enemies) if (e.ai.state === 'attack') { e.ai.canSee = false; e.ai.state = 'hunt'; e.ai.huntTimer = 6; e.burstLeft = 0; }
+    for (const e of enemies) if (e.ai.state === 'attack' && e.ai.target === player) { e.ai.canSee = false; e.ai.state = 'hunt'; e.ai.huntTimer = 6; e.burstLeft = 0; }
     for (let i = 0; i < 60; i++) smokePuff(4);
   }
   toast(BUFFS[type].msg, BUFFS[type].color);
@@ -800,6 +806,9 @@ resetStats();
 const player = new Tank(true);
 const enemyPool = Array.from({ length: CFG.poolSize }, () => new Tank(false));
 const boss = new Tank(false, true);
+const allyPool = [0, 1, 2].map(() => new Tank(false, false, true));
+const allies = [];                 // 当前波次的队友（含残骸）
+const allTanks = () => [player, ...allies, ...enemies];
 const enemies = [];                // 当前波次在场的敌人（含残骸）
 
 const state = {
@@ -814,7 +823,7 @@ const state = {
 };
 
 function newAI(x, z) {
-  return { state: 'patrol', wp: randomWaypoint(x, z), wpTimer: 10, lastSeen: new THREE.Vector3(), lostTime: 0,
+  return { target: null, state: 'patrol', wp: randomWaypoint(x, z), wpTimer: 10, lastSeen: new THREE.Vector3(), lostTime: 0,
     losTimer: rand() * 0.3, canSee: false, strafeDir: rand() > 0.5 ? 1 : -1, strafeTimer: 3, stuckTimer: 0, unstick: 0,
     lastPos: new THREE.Vector3(x, 0, z) };
 }
@@ -833,12 +842,24 @@ function findSpawn(minDist, pad) {
   return ENEMY_SPAWNS[0];
 }
 
+// 在玩家两侧或侧前方找一块空地放置队友（避开正后方，以免挡住镜头）
+function findAllySpot() {
+  for (let d = 8; d < 30; d += 2) for (const off of [1.6, -1.6, 0.9, -0.9]) {
+    const x = player.pos.x + Math.sin(player.heading + off) * d, z = player.pos.z + Math.cos(player.heading + off) * d;
+    if (Math.abs(x) > 86 || Math.abs(z) > 86 || obstacleAt(x, -100, z, 2.8)) continue;
+    if (allTanks().some((t) => Math.hypot(t.pos.x - x, t.pos.z - z) < 6.5)) continue;
+    return { x, z };
+  }
+  return { x: player.pos.x, z: player.pos.z };
+}
+
+const allyText = (W) => (W.allies ? ` · ${W.allies} 名队友支援` : '');
 function startWave(n) {
   const W = WAVES[n - 1];
   state.wave = n; state.endTimer = -1; state.dropTimer = Math.min(state.dropTimer, 8);
   for (const s of shells) { s.active = false; s.mesh.visible = false; }
-  for (const t of [...enemyPool, boss]) { t.alive = false; t.group.visible = false; }
-  enemies.length = 0;
+  for (const t of [...enemyPool, ...allyPool, boss]) { t.alive = false; t.group.visible = false; }
+  enemies.length = 0; allies.length = 0;
   const place = (t, s) => {
     t.reset(s.x, s.z, Math.atan2(player.pos.x - s.x, player.pos.z - s.z) + (rand() - 0.5));
     t.ai = newAI(s.x, s.z);
@@ -853,6 +874,14 @@ function startWave(n) {
     t.P = { ...CFG.enemy, ...W, maxFwd: CFG.enemy.maxFwd * W.speed }; t.maxHp = W.hp;
     place(t, n === 1 ? ENEMY_SPAWNS[i] : findSpawn(58, 3.5));
   }
+  for (let i = 0; i < (W.allies || 0); i++) {
+    const t = allyPool[i], s = findAllySpot();
+    t.P = { ...CFG.enemy, ...ALLY, maxFwd: PS.maxFwd * 1.05, accel: PS.accel, turn: PS.turn };   // 机动性随玩家引擎升级
+    t.maxHp = ALLY.hp;
+    t.reset(s.x, s.z, player.heading);
+    t.ai = newAI(s.x, s.z);
+    allies.push(t);
+  }
   state.ammo = PS.mag; state.reloading = 0;
   buildAmmoPips();
   updateHUD(true);
@@ -860,7 +889,7 @@ function startWave(n) {
 function waveIntro() {
   const W = WAVES[state.wave - 1];
   Audio.wave(W.boss);
-  toast(W.boss ? '最终波 · 首领坦克来袭' : `第 ${state.wave} 波 · ${W.count} 辆敌方坦克`, W.boss ? 'var(--color-danger)' : 'var(--color-primary)');
+  toast(W.boss ? `最终波 · 首领坦克来袭${allyText(W)}` : `第 ${state.wave} 波 · ${W.count} 辆敌方坦克${allyText(W)}`, W.boss ? 'var(--color-danger)' : 'var(--color-primary)');
 }
 
 function resetGame() {
@@ -883,7 +912,7 @@ function openUpgrade() {
   for (let i = pool.length - 1; i > 0; i--) { const j = (rand() * (i + 1)) | 0; [pool[i], pool[j]] = [pool[j], pool[i]]; }
   state.choices = pool.slice(0, 3);
   $('up-eyebrow').textContent = `第 ${state.wave} 波已肃清 · 奖励 +${bonus}`;
-  $('up-next').textContent = state.wave + 1 === WAVES.length ? '下一波：首领坦克，三连发炮弹，小心应对' : `下一波：${WAVES[state.wave].count} 辆敌方坦克`;
+  $('up-next').textContent = state.wave + 1 === WAVES.length ? `下一波：首领坦克（三连发炮弹）${allyText(WAVES[state.wave])}` : `下一波：${WAVES[state.wave].count} 辆敌方坦克${allyText(WAVES[state.wave])}`;
   $('up-cards').replaceChildren(...state.choices.map((u, i) => {
     const b = document.createElement('button'), lv = state.upgrades[u.id] || 0;
     b.className = 'up-card'; b.dataset.interactive = '';
@@ -986,7 +1015,8 @@ function buildAmmoPips() {
   ui.pips.innerHTML = '';
   for (let i = 0; i < PS.mag; i++) { const d = document.createElement('div'); d.className = 'pip'; ui.pips.appendChild(d); }
 }
-const ebarEls = enemyPool.map(() => { const d = document.createElement('div'); d.className = 'ebar'; d.innerHTML = '<i></i>'; ui.ebars.appendChild(d); return d; });
+const barTanks = [...enemyPool, ...allyPool];
+const ebarEls = barTanks.map((t) => { const d = document.createElement('div'); d.className = t.isAlly ? 'ebar ally' : 'ebar'; d.innerHTML = '<i></i>'; ui.ebars.appendChild(d); return d; });
 
 let toastTimer = 0;
 function toast(msg, color) {
@@ -997,7 +1027,20 @@ const buffEls = Object.fromEntries(Object.entries(BUFFS).map(([id, b]) => {
   const d = document.createElement('div'); d.className = 'buff'; d.style.setProperty('--c', b.color);
   d.innerHTML = `<b>${b.name}</b><span class="num"></span><i></i>`; $('buffs').appendChild(d); return [id, d];
 }));
+const allyEls = allyPool.map((_, i) => {
+  const d = document.createElement('div'); d.className = 'buff ally'; d.style.setProperty('--c', ALLY_COLOR);
+  d.innerHTML = `<b>队友 ${i + 1}</b><span class="num"></span><i></i>`; $('buffs').insertBefore(d, $('buffs').children[i]); return d;
+});
 function updateBuffHUD() {
+  allyPool.forEach((t, i) => {
+    const el = allyEls[i], on = allies.includes(t);
+    el.classList.toggle('on', on);
+    if (!on) return;
+    el.classList.toggle('down', !t.alive);
+    const txt = t.alive ? `${Math.ceil(t.hp)}` : '已击毁';
+    if (el.children[1].textContent !== txt) el.children[1].textContent = txt;
+    el.children[2].style.width = `${(t.hp / t.maxHp) * 100}%`;
+  });
   for (const id in BUFFS) {
     const el = buffEls[id], on = hasBuff(id);
     el.classList.toggle('on', on);
@@ -1074,6 +1117,10 @@ function drawMinimap() {
     tri(e.pos.x, e.pos.z, e.heading, '#e8503e', e.isBoss ? 19 : 11);
   }
   for (const c of crates) { mctx.fillStyle = CRATE_INFO[c.type].color; mctx.strokeStyle = 'rgba(0,0,0,.7)'; mctx.lineWidth = 3; mctx.strokeRect(mx(c.x) - 6, mz(c.z) - 6, 12, 12); mctx.fillRect(mx(c.x) - 6, mz(c.z) - 6, 12, 12); }
+  for (const t of allies) {
+    if (t.alive) tri(t.pos.x, t.pos.z, t.heading, ALLY_COLOR, 12);
+    else { mctx.fillStyle = 'rgba(30,26,22,.9)'; mctx.fillRect(mx(t.pos.x) - 5, mz(t.pos.z) - 5, 10, 10); }
+  }
   tri(player.pos.x, player.pos.z, player.heading, '#f0a032', 14);
   mctx.strokeStyle = 'rgba(240,214,160,.25)'; mctx.lineWidth = 2; mctx.strokeRect(1, 1, S - 2, S - 2);
 }
@@ -1209,7 +1256,21 @@ function updatePlayer(dt) {
 }
 
 // ---------------- 敌人 AI ----------------
-function updateEnemy(e, dt) {
+// 选择目标：优先最近的可见对手，否则返回最近的对手（用于移动计算）
+function pickTarget(e) {
+  const foes = e.isAlly ? enemies : [player, ...allies];
+  let near = null, nd = Infinity, seen = null, sd = e.P.sight;
+  for (const t of foes) {
+    if (!t.alive) continue;
+    const d = t.pos.distanceTo(e.pos) - (t === e.ai.target ? 6 : 0);   // 略微偏向当前目标，避免来回切换
+    if (d < nd) { nd = d; near = t; }
+    if (d < sd && !(t.isPlayer && hasBuff('smoke')) &&
+      lineOfSight(_v1.copy(e.pos).setY(e.pos.y + 2.2 * e.scale), _v2.copy(t.pos).setY(t.pos.y + 1.6 * t.scale))) { sd = d; seen = t; }
+  }
+  e.ai.target = seen || near; e.ai.canSee = !!seen;
+}
+// 敌人与队友共用的 AI
+function updateAI(e, dt) {
   if (!e.alive) {
     e.wreckSmoke -= dt;
     if (e.wreckSmoke > 0 && rand() < dt * 8) spawnParticle(e.pos.x + (rand() - 0.5), e.pos.y + 2, e.pos.z + (rand() - 0.5), (rand() - 0.5), 2.5 + rand(), (rand() - 0.5), 2 + rand(), 0.55, 1.3, -0.3, 0.6, pick(SMOKE));
@@ -1217,19 +1278,28 @@ function updateEnemy(e, dt) {
     return;
   }
   const A = e.ai, EP = e.P;
-  const dx = player.pos.x - e.pos.x, dz = player.pos.z - e.pos.z, dist = Math.hypot(dx, dz);
-
   // 视线（每 0.25 秒检测一次）
   A.losTimer -= dt;
   if (A.losTimer <= 0) {
     A.losTimer = 0.25;
-    A.canSee = player.alive && !hasBuff('smoke') && dist < EP.sight && lineOfSight(_v1.copy(e.pos).setY(e.pos.y + 2.2 * e.scale), _v2.copy(player.pos).setY(player.pos.y + 1.6));
+    pickTarget(e);
   }
-  if (A.canSee) { A.state = 'attack'; A.lastSeen.copy(player.pos); A.lostTime = 0; }
+  if (!A.target || !A.target.alive) { pickTarget(e); if (!A.canSee && A.state !== 'patrol') { A.state = 'patrol'; A.wpTimer = 0; } }
+  const T = A.target || player;      // 没有对手时仅用于占位计算
+  const dx = T.pos.x - e.pos.x, dz = T.pos.z - e.pos.z, dist = Math.hypot(dx, dz);
+  if (A.canSee) { A.state = 'attack'; A.lastSeen.copy(T.pos); A.lostTime = 0; }
   else if (A.state === 'attack') { A.lostTime += dt; if (A.lostTime > 1.2) { A.state = 'hunt'; A.huntTimer = 9; } }
 
   let tx = 0, tz = 0, throttle = 0;
-  if (A.state === 'patrol') {
+  const px = player.pos.x - e.pos.x, pz = player.pos.z - e.pos.z, toPlayer = Math.hypot(px, pz);
+  if (e.isAlly && player.alive && (A.state === 'patrol' || toPlayer > 48)) {
+    // 队友：跟随玩家，走散时先归队（炮塔仍可射击）
+    // 各自守在玩家左右两侧与侧前方的位置，不挡镜头
+    const slot = player.heading + [1.6, -1.6, 0.8][allies.indexOf(e)];
+    const sx = px + Math.sin(slot) * 11, sz = pz + Math.cos(slot) * 11, sd = Math.hypot(sx, sz);
+    if (sd > 5) { tx = sx; tz = sz; throttle = sd > 14 ? 1 : 0.6; }
+    else { tx = Math.sin(e.heading); tz = Math.cos(e.heading); }
+  } else if (A.state === 'patrol') {
     A.wpTimer -= dt;
     const wx = A.wp.x - e.pos.x, wz = A.wp.z - e.pos.z;
     if (Math.hypot(wx, wz) < 5 || A.wpTimer <= 0) {
@@ -1253,7 +1323,7 @@ function updateEnemy(e, dt) {
 
   // 避障：前方探测，被挡则尝试左右偏转
   let desired = Math.atan2(tx, tz);
-  const probe = (yaw, d) => { const px = e.pos.x + Math.sin(yaw) * d, pz = e.pos.z + Math.cos(yaw) * d; const o = obstacleAt(px, -100, pz, e.navRadius); return (o && !(e.isBoss && o.tree)) || Math.abs(px) > CFG.mapHalf - 2 || Math.abs(pz) > CFG.mapHalf - 2; };
+  const probe = (yaw, d) => { const qx = e.pos.x + Math.sin(yaw) * d, qz = e.pos.z + Math.cos(yaw) * d; const o = obstacleAt(qx, -100, qz, e.navRadius); return (o && !(e.isBoss && o.tree)) || Math.abs(qx) > CFG.mapHalf - 2 || Math.abs(qz) > CFG.mapHalf - 2; };
   if (probe(e.heading, 6) || probe(desired, 6)) {
     for (const off of [0.6, -0.6, 1.2, -1.2, 1.8, -1.8]) { const y = desired + off * A.strafeDir; if (!probe(y, 6) && !probe(y, 3)) { desired = y; break; } }
   }
@@ -1268,16 +1338,16 @@ function updateEnemy(e, dt) {
   if (A.unstick > 0) { A.unstick -= dt; throttle = -0.8; steer = A.strafeDir; }
   e.drive(throttle, steer, dt, EP);
 
-  // 炮塔：发现目标时瞄准玩家，否则朝向前方
+  // 炮塔：发现目标时瞄准它，否则朝向前方
   let aimErr = 1;
-  if (A.state === 'attack' && player.alive) {
-    // 按炮弹飞行时间预判玩家的位置
-    const lead = (dist / EP.shellSpeed) * EP.lead * player.speed;
-    const ax = player.pos.x + Math.sin(player.heading) * lead, az = player.pos.z + Math.cos(player.heading) * lead;
+  if (A.state === 'attack' && T.alive) {
+    // 按炮弹飞行时间预判目标的位置
+    const lead = (dist / EP.shellSpeed) * EP.lead * T.speed;
+    const ax = T.pos.x + Math.sin(T.heading) * lead, az = T.pos.z + Math.cos(T.heading) * lead;
     aimErr = e.aimTurret(Math.atan2(ax - e.pos.x, az - e.pos.z), dt, EP.turretTurn);
     e.muzzleWorld(_v1);
     const pd = Math.hypot(ax - _v1.x, az - _v1.z);
-    const tp = clamp(solvePitch(pd, player.pos.y + 1.0 - _v1.y, EP.shellSpeed, CFG.gravity), -0.12, 0.5);
+    const tp = clamp(solvePitch(pd, T.pos.y + 1.0 * T.scale - _v1.y, EP.shellSpeed, CFG.gravity), -0.12, 0.5);
     e.pitch += clamp(tp - e.pitch, -dt, dt);
   } else {
     e.aimTurret(e.heading, dt, EP.turretTurn * 0.5);
@@ -1285,8 +1355,8 @@ function updateEnemy(e, dt) {
   }
   e.cooldown -= dt;
   e.recoil = Math.max(0, e.recoil - dt * 3);
-  if (A.state === 'attack' && A.canSee && e.cooldown <= 0 && aimErr < 0.06 && state.mode === 'playing') {
-    enemyShoot(e, dist);
+  if (A.state === 'attack' && A.canSee && T.alive && e.cooldown <= 0 && aimErr < 0.06 && state.mode === 'playing') {
+    aiShoot(e, dist);
     // 首领半血后射击更频繁
     const rage = e.isBoss && e.hp < e.maxHp * 0.5 ? 0.72 : 1;
     e.cooldown = (2.3 + rand() * 1.6) * EP.fireMul * rage;
@@ -1295,7 +1365,7 @@ function updateEnemy(e, dt) {
   if (e.burstLeft > 0) {
     e.burstTimer -= dt;
     if (e.burstTimer <= 0) {
-      if (state.mode === 'playing' && player.alive) enemyShoot(e, dist);
+      if (state.mode === 'playing' && T.alive) aiShoot(e, dist);
       e.burstLeft--; e.burstTimer = EP.burstGap;
     }
   }
@@ -1305,12 +1375,12 @@ function updateEnemy(e, dt) {
   if (Math.abs(e.speed) > 3 && e.dustTimer <= 0) { e.dustTimer = 0.08; trackDust(e); }
 }
 // 射击误差随距离增大，随波次减小
-function enemyShoot(e, dist) {
+function aiShoot(e, dist) {
   const spread = (0.012 + dist * 0.0009) * e.P.spread;
   const savedYaw = e.turretYaw, savedPitch = e.pitch;
   e.turretYaw += (rand() - 0.5) * 2 * spread; e.pitch += (rand() - 0.5) * 2 * spread * 0.8;
   e.syncVisual(0);
-  if (fireShell(e, e.P.shellSpeed)) { muzzleFX(e); Audio.fire(clamp(1 - dist / 120, 0.15, 0.8)); }
+  if (fireShell(e, e.P.shellSpeed)) { muzzleFX(e); Audio.fire(clamp(1 - e.pos.distanceTo(player.pos) / 120, 0.15, 0.8)); }
   e.turretYaw = savedYaw; e.pitch = savedPitch;
   e.recoil = 1;
 }
@@ -1322,7 +1392,7 @@ function trackDust(t) {
 
 // 坦克之间的碰撞
 function resolveTankCollisions() {
-  const all = [player, ...enemies];
+  const all = allTanks();
   for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) {
     const a = all[i], b = all[j];
     const dx = b.pos.x - a.pos.x, dz = b.pos.z - a.pos.z, d = Math.hypot(dx, dz), min = a.radius + b.radius;
@@ -1349,12 +1419,16 @@ function damageTank(t, dmg, attacker) {
     requestAnimationFrame(() => { ui.flash.style.transition = 'opacity 500ms'; ui.flash.style.opacity = '0'; });
     Audio.hurt(); state.shake = Math.max(state.shake, 0.8);
   } else {
-    if (!hasBuff('smoke')) { t.ai.state = 'attack'; t.ai.lastSeen.copy(player.pos); t.ai.lostTime = 0; }
+    // 被对方击中时转向攻击者（烟雾中的玩家不会暴露）
+    if (attacker && attacker.alive && attacker.friendly !== t.friendly && !(attacker.isPlayer && hasBuff('smoke'))) {
+      if (!t.ai.canSee) t.ai.target = attacker;
+      t.ai.state = 'attack'; t.ai.lastSeen.copy(attacker.pos); t.ai.lostTime = 0;
+    }
     if (attacker === player) state.score += 10;
   }
-  if (t.hp <= 0) destroyTank(t);
+  if (t.hp <= 0) destroyTank(t, attacker);
 }
-function destroyTank(t) {
+function destroyTank(t, attacker) {
   t.alive = false; t.hp = 0; t.speed = 0;
   _v1.copy(t.pos); _v1.y += 1;
   explosionFX(_v1, true);
@@ -1367,11 +1441,14 @@ function destroyTank(t) {
   state.shake = Math.max(state.shake, t.isPlayer ? 1.2 : 0.6);
   if (t.isPlayer) {
     state.endTimer = 2.0; toast('坦克被击毁', 'var(--color-danger)');
+  } else if (t.isAlly) {
+    toast('一名队友被击毁', 'var(--color-danger)');
   } else {
-    const pts = t.isBoss ? 1000 : 100;
-    state.kills++; state.score += pts;
+    const byAlly = !!attacker && attacker.isAlly;
+    const pts = (t.isBoss ? 1000 : 100) * (byAlly ? 0.5 : 1);      // 队友击毁得分减半，不计入玩家击毁数
+    if (!byAlly) state.kills++; state.score += pts;
     const left = enemies.filter((e) => e.alive).length;
-    toast(left ? `${t.isBoss ? '首领坦克' : '敌方坦克'}已摧毁 +${pts} · 剩余 ${left}` : state.wave < WAVES.length ? `第 ${state.wave} 波已肃清` : '最后一辆敌方坦克已摧毁', 'var(--color-primary)');
+    toast(left ? `${byAlly ? `队友击毁${t.isBoss ? '首领' : '敌方'}坦克` : t.isBoss ? '首领坦克已摧毁' : '敌方坦克已摧毁'} +${pts} · 剩余 ${left}` : state.wave < WAVES.length ? `第 ${state.wave} 波已肃清` : '最后一辆敌方坦克已摧毁', 'var(--color-primary)');
     if ((rand() < 0.75 && crates.length < 7) || player.hp < PS.hp * 0.5) {
       // 在残骸旁掉落道具：残血时更可能是修理箱
       const type = rand() < (player.hp < PS.hp * 0.5 ? 0.75 : 0.35) ? 'repair' : randomBuff();
@@ -1390,10 +1467,10 @@ function explodeAt(shell, directTarget) {
   const d = pos.distanceTo(player.pos);
   Audio.boom(clamp(1 - d / 110, 0.12, 0.9), false);
   if (d < 30) state.shake = Math.max(state.shake, 0.5 * (1 - d / 30));
-  const all = [player, ...enemies];
+  const all = allTanks();
   let hitEnemy = false;
   for (const t of all) {
-    if (!t.alive) continue;
+    if (!t.alive || (owner.friendly && t.friendly)) continue;      // 玩家与队友之间没有误伤
     if (t === directTarget) { damageTank(t, baseDmg, owner); if (!t.isPlayer) hitEnemy = true; continue; }
     t.centerWorld(_v1);
     const sd = Math.max(0, _v1.distanceTo(pos) - (t.radius - CFG.tankRadius));
@@ -1418,14 +1495,14 @@ function updateShells(dt) {
     for (let sub = 0; sub < 2 && !exploded; sub++) {
       s.pos.addScaledVector(s.vel, dt / 2);
       // 坦克
-      for (const t of [player, ...enemies]) {
-        if (t === s.owner || !t.alive) continue;
+      for (const t of allTanks()) {
+        if (t === s.owner || !t.alive || (s.owner.friendly && t.friendly)) continue;
         t.centerWorld(_v1);
         if (_v1.distanceToSquared(s.pos) < t.radius * t.radius) { explodeAt(s, t); exploded = true; break; }
       }
       if (exploded) break;
       // 残骸也能挡住炮弹
-      for (const t of enemies) {
+      for (const t of [...allies, ...enemies]) {
         if (t.alive) continue;
         if (t === s.owner) continue;
         t.centerWorld(_v1);
@@ -1465,9 +1542,9 @@ function step(dt) {
     updatePlayer(dt);
     updateBuffs(dt);
   }
-  for (const e of enemies) updateEnemy(e, dt);
+  for (const e of [...allies, ...enemies]) updateAI(e, dt);
   resolveTankCollisions();
-  if (state.mode !== 'menu') for (const t of [player, ...enemies]) resolveObstacles(t.pos, t.navRadius, t.isBoss), t.pos.y = heightAt(t.pos.x, t.pos.z);
+  if (state.mode !== 'menu') for (const t of allTanks()) resolveObstacles(t.pos, t.navRadius, t.isBoss), t.pos.y = heightAt(t.pos.x, t.pos.z);
   updateShells(dt);
   updateParticles(dt);
   updateTrees(dt);
@@ -1481,7 +1558,7 @@ function step(dt) {
   // 补给箱动画
   for (const c of crates) { c.t += dt; c.mesh.rotation.y += dt * 1.2; c.mesh.position.y = heightAt(c.x, c.z) + 1.1 + Math.sin(c.t * 3) * 0.2; }
   // 受击闪烁
-  for (const t of [player, ...enemies]) {
+  for (const t of allTanks()) {
     if (t.hitFlash > 0) { t.hitFlash -= dt; const v = Math.max(0, t.hitFlash) * 3; t.mats.hull.emissive.setRGB(v, v * 0.4, v * 0.2); }
     t.syncVisual(0.15);
   }
@@ -1539,9 +1616,9 @@ function updateWorldUI() {
   ui.reticle.classList.toggle('reloading', state.reloading > 0 || player.cooldown > 0);
   // 敌人血条
   const W = window.innerWidth, H = window.innerHeight;
-  enemyPool.forEach((e, i) => {
+  barTanks.forEach((e, i) => {
     const el = ebarEls[i];
-    const show = state.mode !== 'menu' && e.alive && e.hp < e.maxHp && e.pos.distanceTo(player.pos) < 90;
+    const show = state.mode !== 'menu' && e.alive && (e.isAlly || e.hp < e.maxHp) && e.pos.distanceTo(player.pos) < 90;
     if (!show) { el.style.display = 'none'; return; }
     _v1.copy(e.pos); _v1.y += 4.2; _v1.project(camera);
     if (_v1.z > 1 || Math.abs(_v1.x) > 1.1 || Math.abs(_v1.y) > 1.1) { el.style.display = 'none'; return; }
@@ -1616,9 +1693,10 @@ window.render_game_to_text = () => JSON.stringify({
   player: { x: +player.pos.x.toFixed(1), z: +player.pos.z.toFixed(1), heading: +player.heading.toFixed(2), speed: +player.speed.toFixed(1), hp: Math.round(player.hp), ammo: state.ammo, reloading: +state.reloading.toFixed(2), turretYaw: +player.turretWorldYaw.toFixed(2), pitch: +player.pitch.toFixed(2) },
   aim: { x: +state.aim.x.toFixed(1), z: +state.aim.z.toFixed(1), onEnemy: state.aimOnEnemy },
   enemies: enemies.map((e) => ({ boss: e.isBoss, x: +e.pos.x.toFixed(1), z: +e.pos.z.toFixed(1), hp: Math.round(e.hp), alive: e.alive, ai: e.ai.state, dist: +e.pos.distanceTo(player.pos).toFixed(1) })),
+  allies: allies.map((t) => ({ x: +t.pos.x.toFixed(1), z: +t.pos.z.toFixed(1), hp: Math.round(t.hp), alive: t.alive, ai: t.ai.state, dist: +t.pos.distanceTo(player.pos).toFixed(1) })),
   shellsActive: shells.filter((s) => s.active).length,
   crates: crates.map((c) => ({ type: c.type, x: +c.x.toFixed(1), z: +c.z.toFixed(1) })),
   score: state.score, kills: state.kills, time: +state.time.toFixed(1), shots: state.shots, hits: state.hits,
 });
 window.__cam = camera;
-window.__game = { state, player, enemies, startGame, CFG, keys, mouse, touch, destroyTank, damageTank, boss, buffs, PS, WAVES, UPGRADES, crates, shells, obstacles, spawnCrate, chooseUpgrade, startWave };
+window.__game = { state, player, enemies, startGame, CFG, keys, mouse, touch, destroyTank, damageTank, allies, boss, buffs, PS, WAVES, UPGRADES, crates, shells, obstacles, spawnCrate, chooseUpgrade, startWave };

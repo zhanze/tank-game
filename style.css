@@ -120,6 +120,10 @@ body.playing #app canvas { cursor: none; }
 .buff .num { font-size: var(--text-sm); }
 .buff i { position: absolute; left: 0; bottom: 0; height: 3px; background: var(--c); }
 
+.buff.down { opacity: .6; }
+.buff.down b, .buff.down .num { color: var(--color-text-muted); }
+.ebar.ally i { background: #4fd1c0; }
+
 /* 道具说明 */
 .items { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); margin-bottom: var(--space-6); font-size: var(--text-sm); color: var(--color-text-muted); }
 .items div { display: flex; align-items: center; gap: 6px; }
@@ -287,7 +291,10 @@ body.touch .controls { display: none; }
   .label { letter-spacing: 0; }
   #boss-bar { top: 68px; left: var(--space-2); transform: none; width: calc(100% - 136px); padding: 6px var(--space-3) var(--space-2); }
   #buffs { top: 132px; bottom: auto; left: var(--space-2); width: 124px; }
-  .toast { top: 304px; }
+  .toast { top: 344px; }
+  #buffs { gap: 4px; }
+  .buff { padding: 2px 8px 5px; font-size: var(--text-xs); }
+  .buff .num { font-size: var(--text-xs); }
   .items { gap: var(--space-2) var(--space-3); margin-bottom: var(--space-4); }
   #up-cards { grid-template-columns: 1fr; gap: var(--space-2); margin: var(--space-4) 0; }
   .up-card { flex-direction: row; text-align: left; padding: var(--space-3); }
