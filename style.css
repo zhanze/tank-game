@@ -100,6 +100,50 @@ body.playing #app canvas { cursor: none; }
 }
 .toast.show { opacity: 1; }
 
+/* 首领血条 */
+#boss-bar { display: none; top: var(--space-4); left: 50%; transform: translateX(-50%); width: min(400px, 32vw); padding: var(--space-2) var(--space-4) var(--space-3); }
+#boss-bar.on { display: block; }
+#boss-bar .row { margin-bottom: var(--space-1); }
+#boss-bar .num { font-size: var(--text-sm); }
+.boss-name { font-weight: 700; font-size: var(--text-sm); color: #ff8a78; letter-spacing: .08em; }
+#boss-fill { background: var(--color-danger); }
+
+/* 生效中的道具 */
+#buffs { position: absolute; left: var(--space-4); bottom: 96px; display: flex; flex-direction: column; gap: 6px; width: 170px; }
+.buff {
+  display: none; position: relative; overflow: hidden; align-items: baseline; justify-content: space-between;
+  padding: 5px 10px 8px; border-radius: 6px; background: var(--color-surface-strong); border: 1px solid var(--color-border);
+  font-size: var(--text-sm);
+}
+.buff.on { display: flex; }
+.buff b { color: var(--c); font-weight: 700; }
+.buff .num { font-size: var(--text-sm); }
+.buff i { position: absolute; left: 0; bottom: 0; height: 3px; background: var(--c); }
+
+/* 道具说明 */
+.items { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); margin-bottom: var(--space-6); font-size: var(--text-sm); color: var(--color-text-muted); }
+.items div { display: flex; align-items: center; gap: 6px; }
+.items b { width: 26px; height: 26px; border-radius: 50%; border: 2px solid var(--c); color: var(--c); display: grid; place-items: center; font-size: 13px; line-height: 1; }
+
+/* 升级卡片 */
+.up-wrap { width: min(760px, 100%); text-align: center; }
+#up-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-3); margin: var(--space-6) 0 var(--space-4); }
+.up-card {
+  position: relative; display: flex; flex-direction: column; align-items: center; gap: var(--space-3);
+  padding: var(--space-6) var(--space-4) var(--space-4); cursor: pointer; text-align: center;
+  font: 400 var(--text-sm)/1.5 var(--font-body); color: var(--color-text);
+  background: rgba(255,255,255,.05); border: 1px solid var(--color-border); border-radius: 10px;
+  transition: transform var(--transition-ui), border-color var(--transition-ui), background var(--transition-ui);
+}
+.up-card:hover, .up-card:focus-visible { border-color: var(--color-primary); background: rgba(240,160,50,.12); transform: translateY(-3px); outline: none; }
+.up-icon { width: 56px; height: 56px; flex: none; border-radius: 50%; border: 2px solid var(--color-primary); color: var(--color-primary); display: grid; place-items: center; font-weight: 700; font-size: 24px; }
+.up-body { display: flex; flex-direction: column; gap: var(--space-1); flex: 1; }
+.up-body b { font-size: var(--text-base); }
+.up-body span { color: var(--color-text-muted); }
+.up-body em { font-style: normal; font-size: var(--text-xs); color: var(--color-ok); }
+#up-next { margin: 0; }
+body.touch .up-card kbd { display: none; }
+
 #damage-flash {
   position: absolute; inset: 0; pointer-events: none; opacity: 0;
   background: radial-gradient(ellipse at center, rgba(232,80,62,0) 45%, rgba(232,80,62,.55) 100%);
@@ -238,4 +282,14 @@ body.touch .controls { display: none; }
   .controls { grid-template-columns: 1fr; }
   .toast { top: 168px; font-size: var(--text-sm); }
   #debug { display: none; }
+  .stats { gap: 12px; }
+  .stat { min-width: 0; }
+  .label { letter-spacing: 0; }
+  #boss-bar { top: 68px; left: var(--space-2); transform: none; width: calc(100% - 136px); padding: 6px var(--space-3) var(--space-2); }
+  #buffs { top: 132px; bottom: auto; left: var(--space-2); width: 124px; }
+  .toast { top: 304px; }
+  .items { gap: var(--space-2) var(--space-3); margin-bottom: var(--space-4); }
+  #up-cards { grid-template-columns: 1fr; gap: var(--space-2); margin: var(--space-4) 0; }
+  .up-card { flex-direction: row; text-align: left; padding: var(--space-3); }
+  .up-icon { width: 44px; height: 44px; font-size: 19px; }
 }

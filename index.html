@@ -23,7 +23,8 @@
 <div id="hud" class="game-ui hidden">
   <div class="panel stats">
     <div class="stat"><span class="label">得分</span><span id="score" class="num">0</span></div>
-    <div class="stat"><span class="label">剩余敌军</span><span id="enemies" class="num">5</span></div>
+    <div class="stat"><span class="label">波次</span><span id="wave" class="num">1 / 5</span></div>
+    <div class="stat"><span class="label">敌军</span><span id="enemies" class="num">3</span></div>
     <div class="stat"><span class="label">用时</span><span id="time" class="num">0:00</span></div>
   </div>
 
@@ -47,6 +48,9 @@
     <div id="reload-label" class="sub">就绪</div>
   </div>
 
+  <div id="boss-bar" class="panel"><div class="row"><span class="boss-name">首领坦克</span><span id="boss-hp" class="num"></span></div><div class="bar"><div id="boss-fill" class="fill"></div></div></div>
+  <div id="buffs"></div>
+
   <div id="toast" class="toast"></div>
   <div id="damage-flash"></div>
   <div id="ebars"></div>
@@ -63,7 +67,7 @@
   <div class="overlay-card">
     <div class="eyebrow">IRON WASTELAND · 3D 坦克突击</div>
     <h1 class="title">钢铁荒原</h1>
-    <p class="lead">荒原上潜伏着 <b>5 辆敌方坦克</b>。利用岩石与废墟作为掩体，算准炮弹的抛物线，把它们全部摧毁。</p>
+    <p class="lead">撑过 <b>5 波进攻</b>，击败最后的首领坦克。每清完一波可选一项升级，战场上还会出现限时道具。</p>
     <div class="controls">
       <div><kbd>W</kbd><kbd>S</kbd><span>前进 / 后退</span></div>
       <div><kbd>A</kbd><kbd>D</kbd><span>车身转向</span></div>
@@ -73,6 +77,13 @@
       <div><kbd>滚轮</kbd><span>视角远近</span></div>
       <div><kbd>Esc</kbd><kbd>P</kbd><span>暂停</span></div>
       <div><kbd>M</kbd><span>静音</span></div>
+    </div>
+    <div class="items">
+      <div style="--c:#a3c95c"><b>修</b><span>恢复装甲</span></div>
+      <div style="--c:#7cc4e8"><b>盾</b><span>挡 3 次伤害</span></div>
+      <div style="--c:#f0a032"><b>速</b><span>装填减半</span></div>
+      <div style="--c:#f7e58a"><b>穿</b><span>伤害加倍</span></div>
+      <div style="--c:#d5d2c8"><b>烟</b><span>敌人看不到你</span></div>
     </div>
     <p class="hint touch-hint">触屏：左下摇杆驾驶，炮塔自动瞄准最近的可见敌人，右下按钮开火。</p>
     <button id="btn-start" class="btn primary" data-interactive>开始作战</button>
@@ -90,6 +101,16 @@
   </div>
 </div>
 
+<!-- 波次间升级 -->
+<div id="upgrade" class="overlay hidden">
+  <div class="overlay-card up-wrap">
+    <div id="up-eyebrow" class="eyebrow"></div>
+    <h2 class="title sm">选择一项升级</h2>
+    <div id="up-cards"></div>
+    <p id="up-next" class="hint"></p>
+  </div>
+</div>
+
 <!-- 结束 -->
 <div id="end" class="overlay hidden">
   <div class="overlay-card small">
@@ -97,6 +118,8 @@
     <h2 id="end-title" class="title sm">胜利</h2>
     <div class="end-stats">
       <div><span class="label">得分</span><span id="end-score" class="num">0</span></div>
+      <div><span class="label">到达波次</span><span id="end-wave" class="num">1 / 5</span></div>
+      <div><span class="label">获得升级</span><span id="end-ups" class="num">0</span></div>
       <div><span class="label">击毁</span><span id="end-kills" class="num">0</span></div>
       <div><span class="label">用时</span><span id="end-time" class="num">0:00</span></div>
       <div><span class="label">命中率</span><span id="end-acc" class="num">0%</span></div>

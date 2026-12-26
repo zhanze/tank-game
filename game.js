@@ -8,13 +8,44 @@ import * as THREE from 'three';
 // ---------------- 配置 ----------------
 const CFG = {
   mapHalf: 92,              // 可活动范围（半边长）
-  enemyCount: 5,
   tankRadius: 2.3,
   gravity: 24,
   player: { maxFwd: 13, maxRev: 6, accel: 16, turn: 1.7, turretTurn: 3.6, hp: 100, shellSpeed: 76, cooldown: 0.55, mag: 6, reload: 2.6, damage: 36 },
   enemy:  { maxFwd: 9,  maxRev: 5, accel: 12, turn: 1.3, turretTurn: 1.6, hp: 100, shellSpeed: 66, damage: 16, sight: 72 },
   splashRadius: 5,
+  poolSize: 6,              // 普通敌人对象池（首领另算）
 };
+
+// 每一波的敌人数量与能力。spread 越小越准，fireMul 越小射速越快，lead 为预判移动的程度
+const WAVES = [
+  { count: 3, hp: 72,  damage: 13, spread: 1.35, fireMul: 1.25, lead: 0,    seek: 0,    speed: 0.9 },
+  { count: 4, hp: 85,  damage: 14, spread: 1.15, fireMul: 1.1,  lead: 0.25, seek: 0.5,  speed: 1.0 },
+  { count: 5, hp: 100, damage: 15, spread: 1.0,  fireMul: 1.0,  lead: 0.5,  seek: 0.7,  speed: 1.05 },
+  { count: 6, hp: 105, damage: 15, spread: 0.95, fireMul: 1.05, lead: 0.7,  seek: 0.85, speed: 1.1, retreat: true },
+  { count: 2, hp: 100, damage: 14, spread: 0.95, fireMul: 1.1,  lead: 0.6,  seek: 0.85, speed: 1.05, boss: true },
+];
+const BOSS = { hp: 640, damage: 15, scale: 1.55, spread: 0.9, fireMul: 1.35, lead: 0.7, seek: 1, maxFwd: 6.5, turn: 0.95, turretTurn: 1.25, burst: 3, burstGap: 0.24, sight: 85 };
+
+// 限时道具
+const BUFFS = {
+  shield: { name: '护盾', icon: '盾', color: '#7cc4e8', dur: 25, msg: '护盾启动：可挡 3 次伤害' },
+  rapid:  { name: '速射', icon: '速', color: '#f0a032', dur: 14, msg: '速射：装填时间减半' },
+  ap:     { name: '穿甲弹', icon: '穿', color: '#f7e58a', dur: 14, msg: '穿甲弹：伤害加倍' },
+  smoke:  { name: '烟雾', icon: '烟', color: '#d5d2c8', dur: 9, msg: '烟雾掩护：敌人看不到你' },
+};
+
+// 本局玩家属性：以 CFG.player 为基础，随升级变化
+const PS = {};
+const UPGRADES = [
+  { id: 'armor',  icon: '甲', name: '加厚装甲', desc: '装甲上限 +20，并立即修复 20', max: 4, apply() { PS.hp += 20; player.hp += 20; } },
+  { id: 'mag',    icon: '匣', name: '扩容弹匣', desc: '弹匣容量 +2 发', max: 3, apply() { PS.mag += 2; } },
+  { id: 'engine', icon: '擎', name: '强化引擎', desc: '移动速度 +15%，转向 +10%', max: 3, apply() { PS.maxFwd *= 1.15; PS.maxRev *= 1.15; PS.accel *= 1.15; PS.turn *= 1.1; } },
+  { id: 'damage', icon: '弹', name: '高爆弹药', desc: '炮弹伤害 +20%', max: 4, apply() { PS.damage *= 1.2; } },
+  { id: 'reload', icon: '装', name: '快速装填', desc: '装填时间 -20%，射速 +10%', max: 3, apply() { PS.reload *= 0.8; PS.cooldown *= 0.9; } },
+  { id: 'splash', icon: '爆', name: '扩大爆炸', desc: '炮弹爆炸范围 +30%', max: 2, apply() { PS.splash *= 1.3; } },
+  { id: 'supply', icon: '补', name: '补给专家', desc: '限时道具的持续时间 +35%', max: 2, apply() { PS.buffMul *= 1.35; } },
+  { id: 'repair', icon: '修', name: '战地大修', desc: '立即恢复一半装甲', max: 9, when: () => player.hp < PS.hp * 0.7, apply() { player.hp = Math.min(PS.hp, player.hp + PS.hp * 0.5); } },
+];
 
 // ---------------- 工具 ----------------
 function mulberry32(a) {
@@ -247,9 +278,18 @@ function obstacleAt(x, y, z, pad = 0) {
 }
 
 // 圆与障碍物碰撞，返回是否发生碰撞（会就地修正 pos）
-function resolveObstacles(pos, r) {
+function fellTree(o, fromX, fromZ) {
+  if (o.fallen) return;
+  o.fallen = true; o.top = heightAt(o.x, o.z) + 0.6; o.fallT = 0; o.fallDir = Math.atan2(fromX - o.x, fromZ - o.z) + Math.PI;
+}
+// crush 为真时（首领）直接碾倒树木
+function resolveObstacles(pos, r, crush = false) {
   let hit = false;
   for (const o of obstacles) {
+    if (crush && o.tree) {
+      if (Math.hypot(pos.x - o.x, pos.z - o.z) < r + o.r + 0.6) fellTree(o, pos.x, pos.z);
+      continue;
+    }
     if (o.kind === 'circle') {
       const dx = pos.x - o.x, dz = pos.z - o.z, min = r + o.r;
       const d2 = dx * dx + dz * dz;
@@ -309,9 +349,15 @@ const geoCache = {
 };
 
 class Tank {
-  constructor(isPlayer) {
+  constructor(isPlayer, isBoss = false) {
     this.isPlayer = isPlayer;
-    const C = isPlayer ? { hull: '#6b7440', accent: '#f0a032', dark: '#2e2c22' } : { hull: '#545454', accent: '#c8402f', dark: '#262422' };
+    this.isBoss = isBoss;
+    this.scale = isBoss ? BOSS.scale : 1;
+    this.radius = CFG.tankRadius * this.scale;            // 命中与坦克间碰撞
+    this.navRadius = isBoss ? 2.8 : CFG.tankRadius;       // 与地形障碍碰撞（首领略小，避免卡在石缝里）
+    this.P = { ...CFG.enemy };
+    this.maxHp = 100;
+    const C = isBoss ? { hull: '#3d3230', accent: '#e8503e', dark: '#1d1917' } : isPlayer ? { hull: '#6b7440', accent: '#f0a032', dark: '#2e2c22' } : { hull: '#545454', accent: '#c8402f', dark: '#262422' };
     this.mats = {
       hull: new THREE.MeshStandardMaterial({ color: C.hull, roughness: 0.75, metalness: 0.15, flatShading: true }),
       dark: new THREE.MeshStandardMaterial({ color: C.dark, roughness: 0.9, flatShading: true }),
@@ -343,6 +389,17 @@ class Tank {
     const mz = add(pivot, geoCache.muzzle, M.dark, 0, 0, 3.55); mz.rotation.x = Math.PI / 2;
     const tip = new THREE.Object3D(); tip.position.set(0, 0, 3.9); pivot.add(tip);
 
+    if (isBoss) {
+      // 首领专属：侧裙装甲、双联副炮、炮塔附加装甲
+      for (const s of [-1, 1]) {
+        add(root, new THREE.BoxGeometry(0.22, 0.9, 4.6), M.hull, s * 2.28, 0.95, 0);
+        add(root, new THREE.BoxGeometry(0.24, 0.18, 4.6), M.accent, s * 2.3, 1.3, 0);
+        const plate = add(turret, new THREE.BoxGeometry(0.35, 0.7, 1.9), M.hull, s * 1.45, 0.45, 0.1); plate.rotation.z = s * -0.15;
+        const side = add(pivot, new THREE.CylinderGeometry(0.1, 0.13, 2.6, 8), M.dark, s * 0.45, 0, 1.3); side.rotation.x = Math.PI / 2;
+      }
+      add(turret, new THREE.CylinderGeometry(0.7, 0.85, 0.45, 8), M.accent, 0, 1.0, -0.4);
+      root.scale.setScalar(this.scale);
+    }
     this.group = root; this.turret = turret; this.pivot = pivot; this.tip = tip; this.antenna = ant;
     scene.add(root);
 
@@ -358,7 +415,8 @@ class Tank {
     this.turretYaw = 0;       // 炮塔相对车身的偏航
     this.pitch = 0.05;
     this.recoil = 0;
-    this.hp = this.isPlayer ? CFG.player.hp : CFG.enemy.hp;
+    this.hp = this.maxHp;
+    this.burstLeft = 0; this.burstTimer = 0;
     this.alive = true;
     this.cooldown = 1.0 + (this.isPlayer ? 0 : rand() * 1.5);
     this.wreckSmoke = 0;
@@ -387,7 +445,7 @@ class Tank {
     const slopeFactor = clamp(1 - slope * Math.sign(this.speed) * 0.9, 0.5, 1.15);
     this.pos.x += fx * this.speed * slopeFactor * dt;
     this.pos.z += fz * this.speed * slopeFactor * dt;
-    const hit = resolveObstacles(this.pos, CFG.tankRadius);
+    const hit = resolveObstacles(this.pos, this.navRadius, this.isBoss);
     if (hit) this.speed *= 0.85;
     this.pos.y = heightAt(this.pos.x, this.pos.z);
     return hit;
@@ -414,6 +472,7 @@ class Tank {
     this.antenna.rotation.x = clamp(-this.speed * 0.02, -0.25, 0.25);
   }
 
+  centerWorld(out) { out.copy(this.pos); out.y += 1.1 * this.scale; return out; }
   muzzleWorld(out) { this.group.updateMatrixWorld(true); return this.tip.getWorldPosition(out); }
 }
 
@@ -434,8 +493,9 @@ const shellMatEnemy = new THREE.MeshBasicMaterial({ color: '#ff8a5c', toneMapped
 const shells = [];
 for (let i = 0; i < 48; i++) {
   const m = new THREE.Mesh(shellGeo, shellMat); m.scale.set(1, 1, 2.6); m.visible = false; scene.add(m);
-  shells.push({ mesh: m, active: false, pos: new THREE.Vector3(), vel: new THREE.Vector3(), owner: null, life: 0 });
+  shells.push({ mesh: m, active: false, pos: new THREE.Vector3(), vel: new THREE.Vector3(), owner: null, life: 0, dmg: 0, splash: CFG.splashRadius });
 }
+const shellMatAP = new THREE.MeshBasicMaterial({ color: '#ffffff', toneMapped: false });
 function fireShell(tank, speed) {
   const s = shells.find((x) => !x.active);
   if (!s) return null;
@@ -443,7 +503,10 @@ function fireShell(tank, speed) {
   const yaw = tank.turretWorldYaw, p = tank.pitch;
   s.vel.set(Math.sin(yaw) * Math.cos(p), Math.sin(p), Math.cos(yaw) * Math.cos(p)).multiplyScalar(speed);
   s.owner = tank; s.life = 0; s.active = true;
-  s.mesh.material = tank.isPlayer ? shellMat : shellMatEnemy;
+  const ap = tank.isPlayer && hasBuff('ap');
+  s.dmg = tank.isPlayer ? PS.damage * (ap ? 2 : 1) : tank.P.damage;
+  s.splash = tank.isPlayer ? PS.splash : CFG.splashRadius;
+  s.mesh.material = ap ? shellMatAP : tank.isPlayer ? shellMat : shellMatEnemy;
   s.mesh.visible = true;
   s.mesh.position.copy(s.pos);
   return s;
@@ -544,16 +607,87 @@ const crateMat = new THREE.MeshStandardMaterial({ color: '#7d6a3a', flatShading:
 const crossMat = new THREE.MeshBasicMaterial({ color: '#a3c95c', toneMapped: false });
 const crossGeoA = new THREE.BoxGeometry(1.46, 0.3, 0.7), crossGeoB = new THREE.BoxGeometry(0.7, 0.3, 1.46);
 const crates = [];
-function spawnCrate(x, z) {
+const buffCrateMats = {}, buffIconMats = {};
+for (const id in BUFFS) buffCrateMats[id] = new THREE.MeshStandardMaterial({ color: BUFFS[id].color, flatShading: true, roughness: 0.6, emissive: BUFFS[id].color, emissiveIntensity: 0.25 });
+const CRATE_INFO = { repair: { icon: '修', color: '#a3c95c' }, ...BUFFS };
+// 道具头顶的文字图标（首次出现时绘制，确保字体已加载）
+function iconMaterial(type) {
+  if (buffIconMats[type]) return buffIconMats[type];
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const g = c.getContext('2d');
+  g.fillStyle = 'rgba(22,20,15,.88)'; g.strokeStyle = CRATE_INFO[type].color; g.lineWidth = 9;
+  g.beginPath(); g.arc(64, 64, 56, 0, Math.PI * 2); g.fill(); g.stroke();
+  g.fillStyle = CRATE_INFO[type].color; g.font = '700 64px "Noto Sans SC", sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(CRATE_INFO[type].icon, 64, 68);
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+  return (buffIconMats[type] = new THREE.SpriteMaterial({ map: tex, toneMapped: false, fog: false }));
+}
+function spawnCrate(x, z, type = 'repair') {
   const g = new THREE.Group();
-  g.add(shadowed(new THREE.Mesh(crateGeo, crateMat)));
-  const a = new THREE.Mesh(crossGeoA, crossMat); a.position.y = 0.6; const b = new THREE.Mesh(crossGeoB, crossMat); b.position.y = 0.6;
-  g.add(a, b);
+  g.add(shadowed(new THREE.Mesh(crateGeo, type === 'repair' ? crateMat : buffCrateMats[type])));
+  if (type === 'repair') {
+    const a = new THREE.Mesh(crossGeoA, crossMat); a.position.y = 0.6; const b = new THREE.Mesh(crossGeoB, crossMat); b.position.y = 0.6;
+    g.add(a, b);
+  }
+  const icon = new THREE.Sprite(iconMaterial(type)); icon.position.y = 2.5; icon.scale.setScalar(2.1); g.add(icon);
   g.position.set(x, heightAt(x, z) + 1.2, z);
   scene.add(g);
-  crates.push({ mesh: g, x, z, t: 0 });
+  crates.push({ mesh: g, x, z, t: 0, type });
 }
 function clearCrates() { for (const c of crates) scene.remove(c.mesh); crates.length = 0; }
+
+// ---------------- 限时道具效果 ----------------
+const buffs = { shield: 0, rapid: 0, ap: 0, smoke: 0, shieldHits: 0 };
+const hasBuff = (id) => buffs[id] > 0;
+const shieldMesh = new THREE.Mesh(new THREE.IcosahedronGeometry(3.7, 2), new THREE.MeshBasicMaterial({ color: '#7cc4e8', transparent: true, opacity: 0.2, wireframe: true, depthWrite: false, toneMapped: false }));
+shieldMesh.visible = false; scene.add(shieldMesh);
+function clearBuffs() { for (const k in buffs) buffs[k] = 0; shieldMesh.visible = false; }
+function applyPickup(type) {
+  Audio.pickup();
+  if (type === 'repair') {
+    const before = player.hp;
+    player.hp = Math.min(PS.hp, player.hp + 35);
+    toast(`装甲修复 +${Math.round(player.hp - before)}`, 'var(--color-ok)');
+    return;
+  }
+  buffs[type] = BUFFS[type].dur * PS.buffMul;
+  if (type === 'shield') buffs.shieldHits = 3;
+  if (type === 'rapid') state.reloading = Math.min(state.reloading, reloadTime());
+  if (type === 'smoke') {
+    // 敌人立刻丢失目标，只会去最后看到玩家的位置搜索
+    for (const e of enemies) if (e.ai.state === 'attack') { e.ai.canSee = false; e.ai.state = 'hunt'; e.ai.huntTimer = 6; e.burstLeft = 0; }
+    for (let i = 0; i < 60; i++) smokePuff(4);
+  }
+  toast(BUFFS[type].msg, BUFFS[type].color);
+}
+function smokePuff(r) {
+  const a = rand() * Math.PI * 2, d = 2.5 + rand() * r;
+  spawnParticle(player.pos.x + Math.cos(a) * d, player.pos.y + 0.4, player.pos.z + Math.sin(a) * d, Math.cos(a) * 1.5, 0.8 + rand(), Math.sin(a) * 1.5, 1.1 + rand() * 0.8, 0.22, 0.5, -0.2, 0.8, pick(['#d5d2c8', '#bdb9ad', '#a8a498']));
+}
+const reloadTime = () => PS.reload * (hasBuff('rapid') ? 0.5 : 1);
+function updateBuffs(dt) {
+  for (const id in BUFFS) if (buffs[id] > 0) buffs[id] = Math.max(0, buffs[id] - dt);
+  if (hasBuff('smoke') && rand() < dt * 34) smokePuff(2.5);
+  shieldMesh.visible = hasBuff('shield') && player.alive;
+  if (shieldMesh.visible) {
+    player.centerWorld(shieldMesh.position); shieldMesh.rotation.y += dt * 0.6;
+    shieldMesh.material.opacity = buffs.shield < 4 ? 0.12 + 0.12 * Math.abs(Math.sin(buffs.shield * 5)) : 0.1 + buffs.shieldHits * 0.05;
+  }
+  // 战场定时投放道具
+  state.dropTimer -= dt;
+  if (state.dropTimer <= 0) {
+    state.dropTimer = 15 + rand() * 7;
+    if (crates.length < 5) dropRandomCrate();
+  }
+}
+function randomBuff() { return pick(Object.keys(BUFFS)); }
+function dropRandomCrate() {
+  for (let i = 0; i < 30; i++) {
+    const a = rand() * Math.PI * 2, d = 16 + rand() * 26;
+    const x = player.pos.x + Math.cos(a) * d, z = player.pos.z + Math.sin(a) * d;
+    if (Math.abs(x) < 82 && Math.abs(z) < 82 && !obstacleAt(x, -100, z, 3)) { spawnCrate(x, z, randomBuff()); return; }
+  }
+}
 
 // ---------------- 瞄准地面标记 ----------------
 const aimRing = new THREE.Mesh(new THREE.RingGeometry(0.9, 1.15, 28), new THREE.MeshBasicMaterial({ color: '#f1e8d4', transparent: true, opacity: 0.8, depthWrite: false, toneMapped: false }));
@@ -607,6 +741,8 @@ const Audio = {
   clank() { this.tone(900, 0.08, 'square', 0.12); setTimeout(() => this.tone(600, 0.1, 'square', 0.1), 70); },
   hurt() { this.noise(0.3, 3000, 1, 0.5, 'bandpass', 0.3); this.tone(220, 0.2, 'sawtooth', 0.15, 110); },
   pickup() { this.tone(520, 0.12, 'triangle', 0.25); setTimeout(() => this.tone(780, 0.18, 'triangle', 0.25), 90); },
+  shield() { this.tone(1200, 0.18, 'sine', 0.3, 500); },
+  wave(boss) { this.tone(boss ? 98 : 196, 0.5, 'sawtooth', 0.14); setTimeout(() => this.tone(boss ? 82 : 294, 0.7, 'sawtooth', 0.14), 260); },
   click() { this.tone(660, 0.06, 'triangle', 0.15); },
   setEngine(speed, active) {
     if (!this.engine) return;
@@ -659,12 +795,17 @@ const Audio = {
 };
 
 // ---------------- 游戏状态 ----------------
+function resetStats() { Object.assign(PS, CFG.player, { splash: CFG.splashRadius, buffMul: 1 }); }
+resetStats();
 const player = new Tank(true);
-const enemies = Array.from({ length: CFG.enemyCount }, () => new Tank(false));
+const enemyPool = Array.from({ length: CFG.poolSize }, () => new Tank(false));
+const boss = new Tank(false, true);
+const enemies = [];                // 当前波次在场的敌人（含残骸）
 
 const state = {
-  mode: 'menu',            // menu | playing | paused | won | lost
+  mode: 'menu',            // menu | playing | paused | upgrade | won | lost
   score: 0, kills: 0, time: 0, shots: 0, hits: 0,
+  wave: 1, upgrades: {}, upgradeCount: 0, choices: [], dropTimer: 12,
   ammo: CFG.player.mag, reloading: 0,
   endTimer: -1,
   camDist: isTouch ? 24 : 20, camYaw: 0, menuAngle: 0,
@@ -672,21 +813,110 @@ const state = {
   shake: 0,
 };
 
-function resetGame() {
-  player.reset(PLAYER_SPAWN.x, PLAYER_SPAWN.z, PLAYER_SPAWN.heading);
-  enemies.forEach((e, i) => {
-    const s = ENEMY_SPAWNS[i];
-    e.reset(s.x, s.z, Math.atan2(PLAYER_SPAWN.x - s.x, PLAYER_SPAWN.z - s.z) + (rand() - 0.5));
-    e.ai = { state: 'patrol', wp: randomWaypoint(s.x, s.z), wpTimer: 10, lastSeen: new THREE.Vector3(), lostTime: 0,
-      losTimer: rand() * 0.3, canSee: false, strafeDir: rand() > 0.5 ? 1 : -1, strafeTimer: 3, stuckTimer: 0, unstick: 0,
-      lastPos: new THREE.Vector3(s.x, 0, s.z), aimErr: new THREE.Vector3() };
-  });
+function newAI(x, z) {
+  return { state: 'patrol', wp: randomWaypoint(x, z), wpTimer: 10, lastSeen: new THREE.Vector3(), lostTime: 0,
+    losTimer: rand() * 0.3, canSee: false, strafeDir: rand() > 0.5 ? 1 : -1, strafeTimer: 3, stuckTimer: 0, unstick: 0,
+    lastPos: new THREE.Vector3(x, 0, z) };
+}
+
+// 找一个离玩家够远、没有障碍、彼此分散的出生点
+function findSpawn(minDist, pad) {
+  for (let relax = 0; relax < 4; relax++) {
+    for (let i = 0; i < 120; i++) {
+      const x = (rand() * 2 - 1) * 78, z = (rand() * 2 - 1) * 78;
+      if (Math.hypot(x - player.pos.x, z - player.pos.z) < minDist - relax * 12) continue;
+      if (obstacleAt(x, -100, z, pad)) continue;
+      if (enemies.some((e) => Math.hypot(e.pos.x - x, e.pos.z - z) < 16 - relax * 3)) continue;
+      return { x, z };
+    }
+  }
+  return ENEMY_SPAWNS[0];
+}
+
+function startWave(n) {
+  const W = WAVES[n - 1];
+  state.wave = n; state.endTimer = -1; state.dropTimer = Math.min(state.dropTimer, 8);
   for (const s of shells) { s.active = false; s.mesh.visible = false; }
-  clearCrates();
-  Object.assign(state, { score: 0, kills: 0, time: 0, shots: 0, hits: 0, ammo: CFG.player.mag, reloading: 0, endTimer: -1, shake: 0 });
-  state.camYaw = player.heading;
+  for (const t of [...enemyPool, boss]) { t.alive = false; t.group.visible = false; }
+  enemies.length = 0;
+  const place = (t, s) => {
+    t.reset(s.x, s.z, Math.atan2(player.pos.x - s.x, player.pos.z - s.z) + (rand() - 0.5));
+    t.ai = newAI(s.x, s.z);
+    enemies.push(t);
+  };
+  if (W.boss) {
+    boss.P = { ...CFG.enemy, ...BOSS }; boss.maxHp = BOSS.hp;
+    place(boss, findSpawn(75, 4.2));
+  }
+  for (let i = 0; i < W.count; i++) {
+    const t = enemyPool[i];
+    t.P = { ...CFG.enemy, ...W, maxFwd: CFG.enemy.maxFwd * W.speed }; t.maxHp = W.hp;
+    place(t, n === 1 ? ENEMY_SPAWNS[i] : findSpawn(58, 3.5));
+  }
+  state.ammo = PS.mag; state.reloading = 0;
   buildAmmoPips();
   updateHUD(true);
+}
+function waveIntro() {
+  const W = WAVES[state.wave - 1];
+  Audio.wave(W.boss);
+  toast(W.boss ? '最终波 · 首领坦克来袭' : `第 ${state.wave} 波 · ${W.count} 辆敌方坦克`, W.boss ? 'var(--color-danger)' : 'var(--color-primary)');
+}
+
+function resetGame() {
+  resetStats();
+  player.maxHp = PS.hp;
+  player.reset(PLAYER_SPAWN.x, PLAYER_SPAWN.z, PLAYER_SPAWN.heading);
+  clearCrates(); clearBuffs();
+  Object.assign(state, { score: 0, kills: 0, time: 0, shots: 0, hits: 0, shake: 0, upgrades: {}, upgradeCount: 0, choices: [], dropTimer: 8 });
+  state.camYaw = player.heading;
+  startWave(1);
+}
+
+// ---------------- 波次之间的升级 ----------------
+function openUpgrade() {
+  state.mode = 'upgrade';
+  ui.toast.classList.remove('show'); toastTimer = 0;
+  const bonus = state.wave * 100;
+  state.score += bonus;
+  const pool = UPGRADES.filter((u) => (state.upgrades[u.id] || 0) < u.max && (!u.when || u.when()));
+  for (let i = pool.length - 1; i > 0; i--) { const j = (rand() * (i + 1)) | 0; [pool[i], pool[j]] = [pool[j], pool[i]]; }
+  state.choices = pool.slice(0, 3);
+  $('up-eyebrow').textContent = `第 ${state.wave} 波已肃清 · 奖励 +${bonus}`;
+  $('up-next').textContent = state.wave + 1 === WAVES.length ? '下一波：首领坦克，三连发炮弹，小心应对' : `下一波：${WAVES[state.wave].count} 辆敌方坦克`;
+  $('up-cards').replaceChildren(...state.choices.map((u, i) => {
+    const b = document.createElement('button'), lv = state.upgrades[u.id] || 0;
+    b.className = 'up-card'; b.dataset.interactive = '';
+    b.innerHTML = `<span class="up-icon">${u.icon}</span><span class="up-body"><b>${u.name}</b><span>${u.desc}</span><em>${u.id === 'repair' ? '一次性' : `等级 ${lv} → ${lv + 1}`}</em></span><kbd>${i + 1}</kbd>`;
+    b.addEventListener('click', () => chooseUpgrade(i));
+    return b;
+  }));
+  showOverlay('upgrade');
+  $('touch').classList.add('hidden');
+  document.body.classList.remove('playing');
+  Audio.setEngine(0, false); Audio.pickup();
+  updateHUD(true);
+}
+function chooseUpgrade(i) {
+  const u = state.choices[i];
+  if (state.mode !== 'upgrade' || !u) return;
+  u.apply();
+  state.upgrades[u.id] = (state.upgrades[u.id] || 0) + 1; state.upgradeCount++;
+  player.maxHp = PS.hp;
+  player.hp = Math.min(PS.hp, player.hp + 15);   // 波次间的小幅整备
+  state.choices = [];
+  Audio.click();
+  startWave(state.wave + 1);
+  enterPlay();
+  waveIntro();
+}
+function enterPlay() {
+  mouse.down = false; touch.fire = false; touch.joyId = null; touch.jx = touch.jy = 0; knob.style.transform = '';
+  state.mode = 'playing';
+  showOverlay(null);
+  $('hud').classList.remove('hidden');
+  if (isTouch) $('touch').classList.remove('hidden');
+  document.body.classList.add('playing');
 }
 
 function randomWaypoint(cx, cz) {
@@ -710,6 +940,7 @@ window.addEventListener('keydown', (e) => {
   if (k === 'm') Audio.toggleMute();
   if (k === 'r' && state.mode === 'playing') startReload();
   if (k === '`' || k === 'f3') $('debug').classList.toggle('hidden');
+  if (state.mode === 'upgrade' && ['1', '2', '3'].includes(k) && !e.repeat) chooseUpgrade(+k - 1);
   if (k === 'enter' && state.mode === 'menu') startGame();
 });
 window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
@@ -749,38 +980,58 @@ fireBtn.addEventListener('touchend', () => { touch.fire = false; });
 const ui = {
   score: $('score'), enemies: $('enemies'), time: $('time'), hpText: $('hp-text'), hpBar: $('hp-bar'),
   ammoText: $('ammo-text'), pips: $('ammo-pips'), reloadBar: $('reload-bar'), reloadLabel: $('reload-label'),
-  toast: $('toast'), flash: $('damage-flash'), reticle: $('reticle'), ebars: $('ebars'), debug: $('debug'),
+  toast: $('toast'), flash: $('damage-flash'), reticle: $('reticle'), ebars: $('ebars'), debug: $('debug'), wave: $('wave'), bossBar: $('boss-bar'), bossFill: $('boss-fill'), bossHp: $('boss-hp'),
 };
 function buildAmmoPips() {
   ui.pips.innerHTML = '';
-  for (let i = 0; i < CFG.player.mag; i++) { const d = document.createElement('div'); d.className = 'pip'; ui.pips.appendChild(d); }
+  for (let i = 0; i < PS.mag; i++) { const d = document.createElement('div'); d.className = 'pip'; ui.pips.appendChild(d); }
 }
-const ebarEls = enemies.map(() => { const d = document.createElement('div'); d.className = 'ebar'; d.innerHTML = '<i></i>'; ui.ebars.appendChild(d); return d; });
+const ebarEls = enemyPool.map(() => { const d = document.createElement('div'); d.className = 'ebar'; d.innerHTML = '<i></i>'; ui.ebars.appendChild(d); return d; });
 
 let toastTimer = 0;
 function toast(msg, color) {
   ui.toast.textContent = msg; ui.toast.style.color = color || ''; ui.toast.classList.add('show'); toastTimer = 1.8;
 }
 let lastHud = {};
+const buffEls = Object.fromEntries(Object.entries(BUFFS).map(([id, b]) => {
+  const d = document.createElement('div'); d.className = 'buff'; d.style.setProperty('--c', b.color);
+  d.innerHTML = `<b>${b.name}</b><span class="num"></span><i></i>`; $('buffs').appendChild(d); return [id, d];
+}));
+function updateBuffHUD() {
+  for (const id in BUFFS) {
+    const el = buffEls[id], on = hasBuff(id);
+    el.classList.toggle('on', on);
+    if (!on) continue;
+    const txt = id === 'shield' ? `×${buffs.shieldHits} · ${Math.ceil(buffs.shield)}s` : `${Math.ceil(buffs[id])}s`;
+    if (el.children[1].textContent !== txt) el.children[1].textContent = txt;
+    el.children[2].style.width = `${clamp(buffs[id] / (BUFFS[id].dur * PS.buffMul), 0, 1) * 100}%`;
+  }
+  const showBoss = boss.alive && enemies.includes(boss) && state.mode !== 'menu';
+  ui.bossBar.classList.toggle('on', showBoss);
+  if (showBoss) { ui.bossFill.style.width = `${(boss.hp / boss.maxHp) * 100}%`; ui.bossHp.textContent = `${Math.ceil(boss.hp)} / ${boss.maxHp}`; }
+}
 function updateHUD(force) {
+  updateBuffHUD();
+  if (force) ui.wave.textContent = `${state.wave} / ${WAVES.length}`;
   const alive = enemies.filter((e) => e.alive).length;
   const vals = { score: state.score, alive, t: Math.floor(state.time), hp: Math.ceil(Math.max(0, player.hp)), ammo: state.ammo, rl: state.reloading > 0 ? Math.round(state.reloading * 20) : -1 };
   if (force || vals.score !== lastHud.score) ui.score.textContent = vals.score;
   if (force || vals.alive !== lastHud.alive) ui.enemies.textContent = vals.alive;
   if (force || vals.t !== lastHud.t) ui.time.textContent = fmtTime(vals.t);
   if (force || vals.hp !== lastHud.hp) {
-    ui.hpText.textContent = vals.hp;
-    ui.hpBar.style.width = `${vals.hp}%`;
-    ui.hpBar.style.background = vals.hp > 55 ? 'var(--color-ok)' : vals.hp > 25 ? 'var(--color-primary)' : 'var(--color-danger)';
+    const pct = (vals.hp / PS.hp) * 100;
+    ui.hpText.textContent = `${vals.hp} / ${PS.hp}`;
+    ui.hpBar.style.width = `${pct}%`;
+    ui.hpBar.style.background = pct > 55 ? 'var(--color-ok)' : pct > 25 ? 'var(--color-primary)' : 'var(--color-danger)';
   }
   if (force || vals.ammo !== lastHud.ammo || vals.rl !== lastHud.rl) {
-    ui.ammoText.textContent = `${state.ammo} / ${CFG.player.mag}`;
+    ui.ammoText.textContent = `${state.ammo} / ${PS.mag}`;
     [...ui.pips.children].forEach((p, i) => p.classList.toggle('empty', i >= state.ammo));
     if (state.reloading > 0) {
-      ui.reloadBar.style.width = `${(1 - state.reloading / CFG.player.reload) * 100}%`;
+      ui.reloadBar.style.width = `${(1 - clamp(state.reloading / reloadTime(), 0, 1)) * 100}%`;
       ui.reloadLabel.textContent = '装填中…';
     } else {
-      ui.reloadBar.style.width = `${(1 - clamp(player.cooldown / CFG.player.cooldown, 0, 1)) * 100}%`;
+      ui.reloadBar.style.width = `${(1 - clamp(player.cooldown / PS.cooldown, 0, 1)) * 100}%`;
       ui.reloadLabel.textContent = player.cooldown > 0 ? '炮管冷却' : '就绪';
     }
   }
@@ -820,36 +1071,34 @@ function drawMinimap() {
   };
   for (const e of enemies) {
     if (!e.alive) { mctx.fillStyle = 'rgba(30,26,22,.9)'; mctx.fillRect(mx(e.pos.x) - 5, mz(e.pos.z) - 5, 10, 10); continue; }
-    tri(e.pos.x, e.pos.z, e.heading, '#e8503e', 11);
+    tri(e.pos.x, e.pos.z, e.heading, '#e8503e', e.isBoss ? 19 : 11);
   }
-  for (const c of crates) { mctx.fillStyle = '#a3c95c'; mctx.fillRect(mx(c.x) - 6, mz(c.z) - 6, 12, 12); }
+  for (const c of crates) { mctx.fillStyle = CRATE_INFO[c.type].color; mctx.strokeStyle = 'rgba(0,0,0,.7)'; mctx.lineWidth = 3; mctx.strokeRect(mx(c.x) - 6, mz(c.z) - 6, 12, 12); mctx.fillRect(mx(c.x) - 6, mz(c.z) - 6, 12, 12); }
   tri(player.pos.x, player.pos.z, player.heading, '#f0a032', 14);
   mctx.strokeStyle = 'rgba(240,214,160,.25)'; mctx.lineWidth = 2; mctx.strokeRect(1, 1, S - 2, S - 2);
 }
 
 // ---------------- 流程控制 ----------------
-function showOverlay(id) { ['menu', 'pause', 'end'].forEach((o) => $(o).classList.toggle('hidden', o !== id)); }
+function showOverlay(id) { ['menu', 'pause', 'upgrade', 'end'].forEach((o) => $(o).classList.toggle('hidden', o !== id)); }
 function startGame() {
   Audio.init(); Audio.click();
   resetGame();
-  state.mode = 'playing';
-  showOverlay(null);
-  $('hud').classList.remove('hidden');
-  if (isTouch) $('touch').classList.remove('hidden');
-  document.body.classList.add('playing');
+  enterPlay();
   camPos.set(player.pos.x, player.pos.y + 14, player.pos.z - 30);
-  toast('消灭全部 5 辆敌方坦克', '');
+  waveIntro();
 }
 function pauseGame() { state.mode = 'paused'; showOverlay('pause'); document.body.classList.remove('playing'); Audio.setEngine(0, false); }
 function resumeGame() { Audio.init(); state.mode = 'playing'; showOverlay(null); document.body.classList.add('playing'); }
 function endGame(win) {
   state.mode = win ? 'won' : 'lost';
-  if (win) state.score += Math.max(0, Math.round(600 - state.time * 2)) + Math.round(player.hp * 3);
+  if (win) state.score += Math.max(0, Math.round(1500 - state.time * 2)) + Math.round(player.hp * 3);
   $('end').className = `overlay ${win ? 'win' : 'lose'}`;
   $('end-eyebrow').textContent = win ? '荒原已肃清' : '你的坦克已被摧毁';
   $('end-title').textContent = win ? '胜利' : '失败';
   $('end-score').textContent = state.score;
-  $('end-kills').textContent = `${state.kills} / ${CFG.enemyCount}`;
+  $('end-kills').textContent = state.kills;
+  $('end-wave').textContent = `${state.wave} / ${WAVES.length}`;
+  $('end-ups').textContent = state.upgradeCount;
   $('end-time').textContent = fmtTime(state.time);
   $('end-acc').textContent = state.shots ? `${Math.round((state.hits / state.shots) * 100)}%` : '0%';
   document.body.classList.remove('playing');
@@ -876,9 +1125,9 @@ function updateAim() {
     for (const e of enemies) {
       if (!e.alive) continue;
       const d = e.pos.distanceTo(player.pos);
-      if (d < bd && lineOfSight(_v1, _v2.copy(e.pos).setY(e.pos.y + 1.5))) { bd = d; best = e; }
+      if (d < bd && lineOfSight(_v1, _v2.copy(e.pos).setY(e.pos.y + 1.5 * e.scale))) { bd = d; best = e; }
     }
-    if (best) { state.aim.copy(best.pos).y += 1.2; state.aimOnEnemy = true; }
+    if (best) { best.centerWorld(state.aim); state.aimOnEnemy = true; }
     else { const y = player.heading; state.aim.set(player.pos.x + Math.sin(y) * 30, 0, player.pos.z + Math.cos(y) * 30); state.aim.y = heightAt(state.aim.x, state.aim.z); }
     return;
   }
@@ -889,8 +1138,8 @@ function updateAim() {
   let tHit = Infinity;
   for (const e of enemies) {
     if (!e.alive) continue;
-    _v1.copy(e.pos); _v1.y += 1.2;
-    const t = raycaster.ray.distanceSqToPoint(_v1) < 2.6 * 2.6 ? o.distanceTo(_v1) : Infinity;
+    e.centerWorld(_v1);
+    const t = raycaster.ray.distanceSqToPoint(_v1) < (2.6 * e.scale) ** 2 ? o.distanceTo(_v1) : Infinity;
     if (t < tHit) { tHit = t; state.aim.copy(_v1); state.aimOnEnemy = true; }
   }
   // 再沿射线步进求与地形的交点
@@ -912,8 +1161,8 @@ function updateAim() {
 }
 
 function startReload() {
-  if (state.reloading > 0 || state.ammo === CFG.player.mag) return;
-  state.reloading = CFG.player.reload; Audio.clank();
+  if (state.reloading > 0 || state.ammo === PS.mag) return;
+  state.reloading = reloadTime(); Audio.clank();
 }
 
 function updatePlayer(dt) {
@@ -924,7 +1173,7 @@ function updatePlayer(dt) {
   if (keys.has('a') || keys.has('arrowleft')) steer += 1;
   if (keys.has('d') || keys.has('arrowright')) steer -= 1;
   if (touch.joyId !== null) { thr = -touch.jy; steer = -touch.jx; if (Math.abs(thr) < 0.15) thr = 0; }
-  player.drive(thr, steer, dt, CFG.player);
+  player.drive(thr, steer, dt, PS);
 
   // 炮塔与炮管俯仰
   const dx = state.aim.x - player.pos.x, dz = state.aim.z - player.pos.z;
@@ -938,12 +1187,12 @@ function updatePlayer(dt) {
   player.recoil = Math.max(0, player.recoil - dt * 3);
   if (state.reloading > 0) {
     state.reloading -= dt;
-    if (state.reloading <= 0) { state.reloading = 0; state.ammo = CFG.player.mag; Audio.clank(); }
+    if (state.reloading <= 0) { state.reloading = 0; state.ammo = PS.mag; Audio.clank(); }
   }
   const wantFire = mouse.down || keys.has(' ') || touch.fire;
   if (wantFire && player.cooldown <= 0 && state.reloading <= 0 && state.ammo > 0) {
     if (fireShell(player, CFG.player.shellSpeed)) {
-      player.cooldown = CFG.player.cooldown; player.recoil = 1; state.ammo--; state.shots++;
+      player.cooldown = PS.cooldown * (hasBuff('rapid') ? 0.6 : 1); player.recoil = 1; state.ammo--; state.shots++;
       muzzleFX(player); Audio.fire(1); state.shake = Math.max(state.shake, 0.35);
       if (state.ammo === 0) startReload();
     }
@@ -952,10 +1201,8 @@ function updatePlayer(dt) {
   for (let i = crates.length - 1; i >= 0; i--) {
     const c = crates[i];
     if (Math.hypot(c.x - player.pos.x, c.z - player.pos.z) < 3.2) {
-      const before = player.hp;
-      player.hp = Math.min(CFG.player.hp, player.hp + 35);
-      scene.remove(c.mesh); crates.splice(i, 1); Audio.pickup();
-      toast(`装甲修复 +${Math.round(player.hp - before)}`, 'var(--color-ok)');
+      scene.remove(c.mesh); crates.splice(i, 1);
+      applyPickup(c.type);
     }
   }
   Audio.setEngine(player.speed, state.mode === 'playing');
@@ -969,14 +1216,14 @@ function updateEnemy(e, dt) {
     if (e.wreckSmoke > 18 && rand() < dt * 10) spawnParticle(e.pos.x, e.pos.y + 1.8, e.pos.z, (rand() - 0.5) * 2, 3, (rand() - 0.5) * 2, 0.4, 0.5, 0.2, -1, 1, pick(FIRE));
     return;
   }
-  const A = e.ai, EP = CFG.enemy;
+  const A = e.ai, EP = e.P;
   const dx = player.pos.x - e.pos.x, dz = player.pos.z - e.pos.z, dist = Math.hypot(dx, dz);
 
   // 视线（每 0.25 秒检测一次）
   A.losTimer -= dt;
   if (A.losTimer <= 0) {
     A.losTimer = 0.25;
-    A.canSee = player.alive && dist < EP.sight && lineOfSight(_v1.copy(e.pos).setY(e.pos.y + 2.2), _v2.copy(player.pos).setY(player.pos.y + 1.6));
+    A.canSee = player.alive && !hasBuff('smoke') && dist < EP.sight && lineOfSight(_v1.copy(e.pos).setY(e.pos.y + 2.2 * e.scale), _v2.copy(player.pos).setY(player.pos.y + 1.6));
   }
   if (A.canSee) { A.state = 'attack'; A.lastSeen.copy(player.pos); A.lostTime = 0; }
   else if (A.state === 'attack') { A.lostTime += dt; if (A.lostTime > 1.2) { A.state = 'hunt'; A.huntTimer = 9; } }
@@ -985,7 +1232,11 @@ function updateEnemy(e, dt) {
   if (A.state === 'patrol') {
     A.wpTimer -= dt;
     const wx = A.wp.x - e.pos.x, wz = A.wp.z - e.pos.z;
-    if (Math.hypot(wx, wz) < 5 || A.wpTimer <= 0) { A.wp = randomWaypoint(e.pos.x, e.pos.z); A.wpTimer = 12; }
+    if (Math.hypot(wx, wz) < 5 || A.wpTimer <= 0) {
+      // 后期敌人会主动向玩家方向搜索（烟雾中除外）
+      const seek = rand() < EP.seek && !hasBuff('smoke') && player.alive;
+      A.wp = seek ? randomWaypoint(player.pos.x, player.pos.z) : randomWaypoint(e.pos.x, e.pos.z); A.wpTimer = 12;
+    }
     tx = wx; tz = wz; throttle = 0.55;
   } else if (A.state === 'hunt') {
     A.huntTimer -= dt;
@@ -994,14 +1245,15 @@ function updateEnemy(e, dt) {
   } else {
     A.strafeTimer -= dt;
     if (A.strafeTimer <= 0) { A.strafeDir *= -1; A.strafeTimer = 2.5 + rand() * 2.5; }
-    if (dist > 34) { tx = dx; tz = dz; throttle = 0.9; }
+    if (EP.retreat && e.hp < e.maxHp * 0.4 && dist < 45) { tx = -dx - dz * A.strafeDir; tz = -dz + dx * A.strafeDir; throttle = 0.9; }   // 残血后撤
+    else if (dist > 34) { tx = dx; tz = dz; throttle = 0.9; }
     else if (dist < 15) { tx = -dx; tz = -dz; throttle = 0.7; }
     else { tx = -dz * A.strafeDir; tz = dx * A.strafeDir; throttle = 0.45; }
   }
 
   // 避障：前方探测，被挡则尝试左右偏转
   let desired = Math.atan2(tx, tz);
-  const probe = (yaw, d) => { const px = e.pos.x + Math.sin(yaw) * d, pz = e.pos.z + Math.cos(yaw) * d; return obstacleAt(px, -100, pz, 2.2) || Math.abs(px) > CFG.mapHalf - 2 || Math.abs(pz) > CFG.mapHalf - 2; };
+  const probe = (yaw, d) => { const px = e.pos.x + Math.sin(yaw) * d, pz = e.pos.z + Math.cos(yaw) * d; const o = obstacleAt(px, -100, pz, e.navRadius); return (o && !(e.isBoss && o.tree)) || Math.abs(px) > CFG.mapHalf - 2 || Math.abs(pz) > CFG.mapHalf - 2; };
   if (probe(e.heading, 6) || probe(desired, 6)) {
     for (const off of [0.6, -0.6, 1.2, -1.2, 1.8, -1.8]) { const y = desired + off * A.strafeDir; if (!probe(y, 6) && !probe(y, 3)) { desired = y; break; } }
   }
@@ -1019,9 +1271,12 @@ function updateEnemy(e, dt) {
   // 炮塔：发现目标时瞄准玩家，否则朝向前方
   let aimErr = 1;
   if (A.state === 'attack' && player.alive) {
-    aimErr = e.aimTurret(Math.atan2(dx, dz), dt, EP.turretTurn);
+    // 按炮弹飞行时间预判玩家的位置
+    const lead = (dist / EP.shellSpeed) * EP.lead * player.speed;
+    const ax = player.pos.x + Math.sin(player.heading) * lead, az = player.pos.z + Math.cos(player.heading) * lead;
+    aimErr = e.aimTurret(Math.atan2(ax - e.pos.x, az - e.pos.z), dt, EP.turretTurn);
     e.muzzleWorld(_v1);
-    const pd = Math.hypot(player.pos.x - _v1.x, player.pos.z - _v1.z);
+    const pd = Math.hypot(ax - _v1.x, az - _v1.z);
     const tp = clamp(solvePitch(pd, player.pos.y + 1.0 - _v1.y, EP.shellSpeed, CFG.gravity), -0.12, 0.5);
     e.pitch += clamp(tp - e.pitch, -dt, dt);
   } else {
@@ -1031,26 +1286,37 @@ function updateEnemy(e, dt) {
   e.cooldown -= dt;
   e.recoil = Math.max(0, e.recoil - dt * 3);
   if (A.state === 'attack' && A.canSee && e.cooldown <= 0 && aimErr < 0.06 && state.mode === 'playing') {
-    // 加入随距离增大的射击误差
-    const spread = 0.012 + dist * 0.0009;
-    const savedYaw = e.turretYaw, savedPitch = e.pitch;
-    e.turretYaw += (rand() - 0.5) * 2 * spread; e.pitch += (rand() - 0.5) * 2 * spread * 0.8;
-    if (fireShell(e, EP.shellSpeed)) {
-      muzzleFX(e);
-      const vol = clamp(1 - dist / 120, 0.15, 0.8);
-      Audio.fire(vol);
+    enemyShoot(e, dist);
+    // 首领半血后射击更频繁
+    const rage = e.isBoss && e.hp < e.maxHp * 0.5 ? 0.72 : 1;
+    e.cooldown = (2.3 + rand() * 1.6) * EP.fireMul * rage;
+    if (EP.burst) { e.burstLeft = EP.burst - 1; e.burstTimer = EP.burstGap; }
+  }
+  if (e.burstLeft > 0) {
+    e.burstTimer -= dt;
+    if (e.burstTimer <= 0) {
+      if (state.mode === 'playing' && player.alive) enemyShoot(e, dist);
+      e.burstLeft--; e.burstTimer = EP.burstGap;
     }
-    e.turretYaw = savedYaw; e.pitch = savedPitch;
-    e.cooldown = 2.3 + rand() * 1.6; e.recoil = 1;
   }
 
   // 履带扬尘
   e.dustTimer -= dt;
   if (Math.abs(e.speed) > 3 && e.dustTimer <= 0) { e.dustTimer = 0.08; trackDust(e); }
 }
+// 射击误差随距离增大，随波次减小
+function enemyShoot(e, dist) {
+  const spread = (0.012 + dist * 0.0009) * e.P.spread;
+  const savedYaw = e.turretYaw, savedPitch = e.pitch;
+  e.turretYaw += (rand() - 0.5) * 2 * spread; e.pitch += (rand() - 0.5) * 2 * spread * 0.8;
+  e.syncVisual(0);
+  if (fireShell(e, e.P.shellSpeed)) { muzzleFX(e); Audio.fire(clamp(1 - dist / 120, 0.15, 0.8)); }
+  e.turretYaw = savedYaw; e.pitch = savedPitch;
+  e.recoil = 1;
+}
 function trackDust(t) {
-  const bx = -Math.sin(t.heading) * 2.4, bz = -Math.cos(t.heading) * 2.4;
-  const sx = Math.cos(t.heading) * 1.75, sz = -Math.sin(t.heading) * 1.75;
+  const k = t.scale, bx = -Math.sin(t.heading) * 2.4 * k, bz = -Math.cos(t.heading) * 2.4 * k;
+  const sx = Math.cos(t.heading) * 1.75 * k, sz = -Math.sin(t.heading) * 1.75 * k;
   for (const s of [-1, 1]) spawnParticle(t.pos.x + bx + sx * s, t.pos.y + 0.3, t.pos.z + bz + sz * s, (rand() - 0.5), 0.8 + rand(), (rand() - 0.5), 0.9 + rand() * 0.5, 0.5, 1.4, -0.2, 1.5, pick(DUST));
 }
 
@@ -1059,7 +1325,7 @@ function resolveTankCollisions() {
   const all = [player, ...enemies];
   for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) {
     const a = all[i], b = all[j];
-    const dx = b.pos.x - a.pos.x, dz = b.pos.z - a.pos.z, d = Math.hypot(dx, dz), min = CFG.tankRadius * 2;
+    const dx = b.pos.x - a.pos.x, dz = b.pos.z - a.pos.z, d = Math.hypot(dx, dz), min = a.radius + b.radius;
     if (d < min && d > 0.001) {
       const push = (min - d) / 2, nx = dx / d, nz = dz / d;
       if (a.alive) { a.pos.x -= nx * push; a.pos.z -= nz * push; } else { b.pos.x += nx * push; b.pos.z += nz * push; }
@@ -1072,13 +1338,18 @@ function resolveTankCollisions() {
 // ---------------- 炮弹更新与伤害 ----------------
 function damageTank(t, dmg, attacker) {
   if (!t.alive) return;
+  if (t.isPlayer && hasBuff('shield')) {
+    buffs.shieldHits--; Audio.shield(); state.shake = Math.max(state.shake, 0.3);
+    if (buffs.shieldHits <= 0) { buffs.shield = 0; toast('护盾耗尽', BUFFS.shield.color); }
+    return;
+  }
   t.hp -= dmg; t.hitFlash = 0.25;
   if (t.isPlayer) {
     ui.flash.style.transition = 'none'; ui.flash.style.opacity = '1';
     requestAnimationFrame(() => { ui.flash.style.transition = 'opacity 500ms'; ui.flash.style.opacity = '0'; });
     Audio.hurt(); state.shake = Math.max(state.shake, 0.8);
   } else {
-    t.ai.state = 'attack'; t.ai.lastSeen.copy(player.pos); t.ai.lostTime = 0;
+    if (!hasBuff('smoke')) { t.ai.state = 'attack'; t.ai.lastSeen.copy(player.pos); t.ai.lostTime = 0; }
     if (attacker === player) state.score += 10;
   }
   if (t.hp <= 0) destroyTank(t);
@@ -1097,42 +1368,44 @@ function destroyTank(t) {
   if (t.isPlayer) {
     state.endTimer = 2.0; toast('坦克被击毁', 'var(--color-danger)');
   } else {
-    state.kills++; state.score += 100;
+    const pts = t.isBoss ? 1000 : 100;
+    state.kills++; state.score += pts;
     const left = enemies.filter((e) => e.alive).length;
-    toast(left ? `敌方坦克已摧毁 +100 · 剩余 ${left}` : '最后一辆敌方坦克已摧毁', 'var(--color-primary)');
-    if (rand() < 0.55 || player.hp < 50) {
-      // 在残骸旁掉落修理箱
+    toast(left ? `${t.isBoss ? '首领坦克' : '敌方坦克'}已摧毁 +${pts} · 剩余 ${left}` : state.wave < WAVES.length ? `第 ${state.wave} 波已肃清` : '最后一辆敌方坦克已摧毁', 'var(--color-primary)');
+    if ((rand() < 0.75 && crates.length < 7) || player.hp < PS.hp * 0.5) {
+      // 在残骸旁掉落道具：残血时更可能是修理箱
+      const type = rand() < (player.hp < PS.hp * 0.5 ? 0.75 : 0.35) ? 'repair' : randomBuff();
       for (let k = 0; k < 8; k++) {
-        const a = rand() * Math.PI * 2, x = t.pos.x + Math.cos(a) * 4.5, z = t.pos.z + Math.sin(a) * 4.5;
-        if (!obstacleAt(x, -100, z, 1)) { spawnCrate(x, z); break; }
+        const a = rand() * Math.PI * 2, x = t.pos.x + Math.cos(a) * (t.radius + 2.5), z = t.pos.z + Math.sin(a) * (t.radius + 2.5);
+        if (!obstacleAt(x, -100, z, 1)) { spawnCrate(x, z, type); break; }
       }
     }
     if (!left) state.endTimer = 1.6;
   }
 }
 
-function explodeAt(pos, owner, directTarget) {
+function explodeAt(shell, directTarget) {
+  const { pos, owner, dmg: baseDmg, splash } = shell;
   explosionFX(pos, false);
   const d = pos.distanceTo(player.pos);
   Audio.boom(clamp(1 - d / 110, 0.12, 0.9), false);
   if (d < 30) state.shake = Math.max(state.shake, 0.5 * (1 - d / 30));
   const all = [player, ...enemies];
-  const baseDmg = owner.isPlayer ? CFG.player.damage : CFG.enemy.damage;
   let hitEnemy = false;
   for (const t of all) {
     if (!t.alive) continue;
     if (t === directTarget) { damageTank(t, baseDmg, owner); if (!t.isPlayer) hitEnemy = true; continue; }
-    _v1.copy(t.pos); _v1.y += 1;
-    const sd = _v1.distanceTo(pos);
-    if (sd < CFG.splashRadius && t !== owner) {
-      damageTank(t, baseDmg * 0.45 * (1 - sd / CFG.splashRadius), owner);
+    t.centerWorld(_v1);
+    const sd = Math.max(0, _v1.distanceTo(pos) - (t.radius - CFG.tankRadius));
+    if (sd < splash && t !== owner) {
+      damageTank(t, baseDmg * 0.45 * (1 - sd / splash), owner);
       if (!t.isPlayer) hitEnemy = true;
     }
   }
   if (owner.isPlayer && hitEnemy) state.hits++;
   // 击中树木：树会倒下
   const o = obstacleAt(pos.x, pos.y, pos.z, 0.8);
-  if (o && o.tree && !o.fallen) { o.fallen = true; o.top = heightAt(o.x, o.z) + 0.6; o.fallT = 0; o.fallDir = Math.atan2(pos.x - o.x, pos.z - o.z) + Math.PI; }
+  if (o && o.tree) fellTree(o, pos.x, pos.z);
 }
 
 function updateShells(dt) {
@@ -1147,21 +1420,22 @@ function updateShells(dt) {
       // 坦克
       for (const t of [player, ...enemies]) {
         if (t === s.owner || !t.alive) continue;
-        _v1.copy(t.pos); _v1.y += 1.1;
-        if (_v1.distanceToSquared(s.pos) < 2.3 * 2.3) { explodeAt(s.pos, s.owner, t); exploded = true; break; }
+        t.centerWorld(_v1);
+        if (_v1.distanceToSquared(s.pos) < t.radius * t.radius) { explodeAt(s, t); exploded = true; break; }
       }
       if (exploded) break;
       // 残骸也能挡住炮弹
       for (const t of enemies) {
         if (t.alive) continue;
-        _v1.copy(t.pos); _v1.y += 1;
-        if (_v1.distanceToSquared(s.pos) < 2.0 * 2.0) { explodeAt(s.pos, s.owner, null); exploded = true; break; }
+        if (t === s.owner) continue;
+        t.centerWorld(_v1);
+        if (_v1.distanceToSquared(s.pos) < (2.0 * t.scale) ** 2) { explodeAt(s, null); exploded = true; break; }
       }
       if (exploded) break;
       const gh = heightAt(s.pos.x, s.pos.z);
       if (s.pos.y < gh || obstacleAt(s.pos.x, s.pos.y, s.pos.z)) {
         if (s.pos.y < gh) s.pos.y = gh;
-        explodeAt(s.pos, s.owner, null); exploded = true;
+        explodeAt(s, null); exploded = true;
       }
     }
     if (exploded || s.life > 5 || Math.abs(s.pos.x) > 140 || Math.abs(s.pos.z) > 140) { s.active = false; s.mesh.visible = false; continue; }
@@ -1184,15 +1458,16 @@ function updateTrees(dt) {
 
 // ---------------- 主更新 ----------------
 function step(dt) {
-  if (state.mode === 'paused') return;
+  if (state.mode === 'paused' || state.mode === 'upgrade') return;
   if (state.mode === 'playing') {
     state.time += dt;
     updateAim();
     updatePlayer(dt);
+    updateBuffs(dt);
   }
   for (const e of enemies) updateEnemy(e, dt);
   resolveTankCollisions();
-  if (state.mode !== 'menu') for (const t of [player, ...enemies]) resolveObstacles(t.pos, CFG.tankRadius), t.pos.y = heightAt(t.pos.x, t.pos.z);
+  if (state.mode !== 'menu') for (const t of [player, ...enemies]) resolveObstacles(t.pos, t.navRadius, t.isBoss), t.pos.y = heightAt(t.pos.x, t.pos.z);
   updateShells(dt);
   updateParticles(dt);
   updateTrees(dt);
@@ -1215,7 +1490,10 @@ function step(dt) {
   if (toastTimer > 0) { toastTimer -= dt; if (toastTimer <= 0) ui.toast.classList.remove('show'); }
   if (state.endTimer > 0 && state.mode === 'playing') {
     state.endTimer -= dt;
-    if (state.endTimer <= 0) { state.endTimer = -1; endGame(player.alive); if (player.alive) showOverlay('end'); else showOverlay('end'); }
+    if (state.endTimer <= 0) { state.endTimer = -1;
+      if (player.alive && state.wave < WAVES.length) openUpgrade();
+      else { endGame(player.alive); showOverlay('end'); }
+    }
   }
 }
 
@@ -1252,7 +1530,7 @@ function updateWorldUI() {
   const showAim = state.mode === 'playing' && player.alive;
   aimRing.visible = showAim;
   if (showAim) {
-    aimRing.position.set(state.aim.x, state.aimOnEnemy ? state.aim.y - 1.0 : state.aim.y + 0.15, state.aim.z);
+    aimRing.position.set(state.aim.x, state.aimOnEnemy ? state.aim.y - 0.9 : state.aim.y + 0.15, state.aim.z);
     aimRing.material.color.set(state.aimOnEnemy ? '#e8503e' : '#f1e8d4');
     const s = 1 + Math.hypot(state.aim.x - player.pos.x, state.aim.z - player.pos.z) * 0.012;
     aimRing.scale.setScalar(s);
@@ -1261,15 +1539,15 @@ function updateWorldUI() {
   ui.reticle.classList.toggle('reloading', state.reloading > 0 || player.cooldown > 0);
   // 敌人血条
   const W = window.innerWidth, H = window.innerHeight;
-  enemies.forEach((e, i) => {
+  enemyPool.forEach((e, i) => {
     const el = ebarEls[i];
-    const show = state.mode !== 'menu' && e.alive && e.hp < CFG.enemy.hp && e.pos.distanceTo(player.pos) < 90;
+    const show = state.mode !== 'menu' && e.alive && e.hp < e.maxHp && e.pos.distanceTo(player.pos) < 90;
     if (!show) { el.style.display = 'none'; return; }
     _v1.copy(e.pos); _v1.y += 4.2; _v1.project(camera);
     if (_v1.z > 1 || Math.abs(_v1.x) > 1.1 || Math.abs(_v1.y) > 1.1) { el.style.display = 'none'; return; }
     el.style.display = 'block';
     el.style.transform = `translate(${(_v1.x * 0.5 + 0.5) * W}px, ${(-_v1.y * 0.5 + 0.5) * H}px)`;
-    el.firstChild.style.width = `${(e.hp / CFG.enemy.hp) * 100}%`;
+    el.firstChild.style.width = `${(e.hp / e.maxHp) * 100}%`;
   });
 }
 
@@ -1333,13 +1611,14 @@ window.advanceTime = (ms) => {
 };
 window.render_game_to_text = () => JSON.stringify({
   note: '世界坐标：x 向西为正，z 向北为正，y 向上；玩家初始位于南侧',
-  mode: state.mode,
+  mode: state.mode, wave: state.wave, upgrades: state.upgrades, choices: state.choices.map((u) => u.id),
+  buffs: Object.fromEntries(Object.entries(buffs).map(([k, v]) => [k, +v.toFixed(1)])),
   player: { x: +player.pos.x.toFixed(1), z: +player.pos.z.toFixed(1), heading: +player.heading.toFixed(2), speed: +player.speed.toFixed(1), hp: Math.round(player.hp), ammo: state.ammo, reloading: +state.reloading.toFixed(2), turretYaw: +player.turretWorldYaw.toFixed(2), pitch: +player.pitch.toFixed(2) },
   aim: { x: +state.aim.x.toFixed(1), z: +state.aim.z.toFixed(1), onEnemy: state.aimOnEnemy },
-  enemies: enemies.map((e) => ({ x: +e.pos.x.toFixed(1), z: +e.pos.z.toFixed(1), hp: Math.round(e.hp), alive: e.alive, ai: e.ai.state, dist: +e.pos.distanceTo(player.pos).toFixed(1) })),
+  enemies: enemies.map((e) => ({ boss: e.isBoss, x: +e.pos.x.toFixed(1), z: +e.pos.z.toFixed(1), hp: Math.round(e.hp), alive: e.alive, ai: e.ai.state, dist: +e.pos.distanceTo(player.pos).toFixed(1) })),
   shellsActive: shells.filter((s) => s.active).length,
-  crates: crates.length,
+  crates: crates.map((c) => ({ type: c.type, x: +c.x.toFixed(1), z: +c.z.toFixed(1) })),
   score: state.score, kills: state.kills, time: +state.time.toFixed(1), shots: state.shots, hits: state.hits,
 });
 window.__cam = camera;
-window.__game = { state, player, enemies, startGame, CFG, keys, mouse, destroyTank, damageTank };
+window.__game = { state, player, enemies, startGame, CFG, keys, mouse, touch, destroyTank, damageTank, boss, buffs, PS, WAVES, UPGRADES, crates, shells, obstacles, spawnCrate, chooseUpgrade, startWave };
